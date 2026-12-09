@@ -4,6 +4,34 @@
 
 Todo lo que hace la app de base es trabajo de Luxotick y sus colaboradores; este build agrega cambios encima de la versión 0.3.2. Más abajo está el README original (en inglés), ya actualizado con estos cambios.
 
+## Capturas
+
+En un PSP Go (480×272), con el tema Flat.
+
+<p align="center">
+  <img src="docs/screenshots/personal/now-playing-flat.png" width="384" alt="Now Playing con el tema Flat">
+  <img src="docs/screenshots/personal/compact.png" width="384" alt="Now Playing compacto con el slide cerrado">
+</p>
+<p align="center"><sub>Now Playing con el tema Flat · el modo compacto, con el slide cerrado</sub></p>
+
+<p align="center">
+  <img src="docs/screenshots/personal/connect-remote.png" width="384" alt="El PSP como control remoto de la PC">
+  <img src="docs/screenshots/personal/devices.png" width="384" alt="Elegir dónde suena la música">
+</p>
+<p align="center"><sub>Spotify Connect: el PSP controla la música de la PC · SELECT elige dónde suena</sub></p>
+
+<p align="center">
+  <img src="docs/screenshots/personal/queue.png" width="384" alt="La fila de reproducción">
+  <img src="docs/screenshots/personal/queue-remote.png" width="384" alt="La fila de la PC vista desde el PSP">
+</p>
+<p align="center"><sub>La fila de reproducción del PSP · la de la PC, vista desde el PSP</sub></p>
+
+<p align="center">
+  <img src="docs/screenshots/personal/search.png" width="384" alt="Search">
+  <img src="docs/screenshots/personal/wifi-reconnecting.png" width="384" alt="Reconectando el Wi-Fi">
+</p>
+<p align="center"><sub>Search · el Wi-Fi se reconecta solo tras un corte</sub></p>
+
 ## Qué cambia en este build
 
 **Spotify Connect** (experimental; se activa en **Settings → Playback → Spotify Connect**)
