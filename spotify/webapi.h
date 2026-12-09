@@ -75,6 +75,7 @@ typedef struct {
     char id[24];          /* base62 track id */
     char name[96];
     char artist[64];
+    char album[48];       /* the album's name; empty when not known */
     unsigned int duration_ms;
     uint8_t cover[20];    /* album cover image file id (i.scdn.co/image/<hex>) */
     uint8_t has_cover;
@@ -111,6 +112,11 @@ int spotify_sp_put_state(const char *client_token, const char *access_token,
                          const char *device_id, const char *connection_id,
                          const uint8_t *body, size_t body_len,
                          uint8_t *reply, size_t reply_cap, size_t *reply_len);
+/* Spotify Connect: a request for another device. path is what follows
+ * /connect-state/v1/ (with the device ids), json the body. HTTP status. */
+int spotify_sp_connect_send(const char *client_token, const char *access_token,
+                            const char *connection_id, const char *method, const char *path,
+                            const char *json);
 /* Saves a song to Liked Songs, or removes it (remove = 1). HTTP status. */
 int spotify_sp_like(const char *client_token, const char *access_token, const char *username,
                     const char *track_id, int remove);
@@ -118,6 +124,12 @@ int spotify_sp_like(const char *client_token, const char *access_token, const ch
  * are filled by spotify_sp_track_details. */
 int spotify_sp_search(const char *client_token, const char *access_token,
                       const char *query, spotify_track *out, int max);
+/* Songs like seed_id (a track id), the way Spotify's autoplay continues
+ * after a single song: its radio station. prev_ids: comma-separated track
+ * ids already played or queued, which the station leaves out (may be
+ * empty). Ids only, in station order. */
+int spotify_sp_radio(const char *client_token, const char *access_token,
+                     const char *seed_id, const char *prev_ids, spotify_track *out, int max);
 /* Fills name/artist/duration for up to SPOTIFY_DETAILS_BATCH tracks. */
 #define SPOTIFY_DETAILS_BATCH 120
 int spotify_sp_track_details(const char *client_token, const char *access_token,

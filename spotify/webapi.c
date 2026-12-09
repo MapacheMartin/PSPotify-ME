@@ -635,7 +635,11 @@ static int track_uri_to_id(const uint8_t *uri, size_t len, char id[24])
 
 static void copy_str(char *out, size_t cap, const uint8_t *data, size_t len)
 {
-    if (len + 1 > cap) len = cap - 1;
+    if (len + 1 > cap) {
+        len = cap - 1;
+        /* Cut before a whole character, not inside one (it would draw as '?'). */
+        while (len > 0 && (data[len] & 0xC0) == 0x80) --len;
+    }
     memcpy(out, data, len);
     out[len] = '\0';
 }
@@ -833,7 +837,7 @@ static int sp_tracks_unlocked(const char *client_token, const char *access_token
     return count;
 }
 
-/* Album { cover_group = 17 { image = 1 { file_id = 1, size = 2 } } }, with
+/* Album { name = 2, cover_group = 17 { image = 1 { file_id = 1, size = 2 } } }, with
  * the older repeated cover = 9 as fallback. Prefers DEFAULT (size 0,
  * 300x300): SMALL (64x64) looks blurry on the Now Playing screen, and LARGE
  * (640x640) is over the PSP-1000's 512x512 cover limit. */
@@ -844,6 +848,10 @@ static void parse_album_cover(const uint8_t *album, size_t len, spotify_track *t
     const uint8_t *images = album;
     size_t images_len = len;
     uint32_t image_field = 9;
+    const uint8_t *name;
+    size_t name_len;
+    if (pb_find_bytes(album, len, 2, &name, &name_len) == 0)
+        copy_str(t->album, sizeof t->album, name, name_len);
     if (pb_find_bytes(album, len, 17, &group, &group_len) == 0) {
         images = group;
         images_len = group_len;
@@ -1104,6 +1112,31 @@ static int sp_search_unlocked(const char *client_token, const char *access_token
     return count;
 }
 
+/* GET /radio-apollo/v3/stations/spotify:track:<id>?autoplay=true: the
+ * station Spotify's clients use for autoplay; JSON with the tracks' URIs. */
+static int sp_radio_unlocked(const char *client_token, const char *access_token,
+                             const char *seed_id, const char *prev_ids,
+                             spotify_track *out, int max)
+{
+    static char url[1280];
+    if (sp_headers(client_token, access_token, "application/json") < 0) return -1;
+    int n = snprintf(url, sizeof url,
+                     SPCLIENT "/radio-apollo/v3/stations/spotify:track:%s?autoplay=true&count=%d",
+                     seed_id, max);
+    if (n > 0 && prev_ids && prev_ids[0])
+        n += snprintf(url + n, sizeof url - (size_t)n, "&prev_tracks=%s", prev_ids);
+    if (n <= 0 || (size_t)n >= sizeof url) return -1;
+    size_t len = 0;
+    int status = sp_get(url, &len);
+    if (status != 200) {
+        log_printf("RADIO: HTTP %d\n", status);
+        return status < 0 ? status : -status;
+    }
+    int count = scan_track_ids(len, out, max);
+    log_printf("RADIO: %d songs (%u bytes)\n", count, (unsigned int)len);
+    return count;
+}
+
 static int sp_recent_unlocked(const char *client_token, const char *access_token,
                               const char *username, spotify_context *out, int max)
 {
@@ -1193,6 +1226,28 @@ int spotify_sp_put_state(const char *client_token, const char *access_token,
     return status;
 }
 
+int spotify_sp_connect_send(const char *client_token, const char *access_token,
+                            const char *connection_id, const char *method, const char *path,
+                            const char *json)
+{
+    static char url[320];
+    static char send_headers[2560];
+    lock();
+    int status = -1;
+    if (sp_headers(client_token, access_token, "application/json") == 0) {
+        const int h = snprintf(send_headers, sizeof send_headers, "%sX-Spotify-Connection-Id: %s\r\n",
+                               headers, connection_id);
+        const int u = snprintf(url, sizeof url, SPCLIENT "/connect-state/v1/%s", path);
+        if (h > 0 && (size_t)h < sizeof send_headers && u > 0 && (size_t)u < sizeof url) {
+            size_t len = 0;
+            status = request_all(method, url, send_headers, (const uint8_t *)json, strlen(json), &len);
+            if (status >= 300) log_printf("CONNECT: HTTP %d: %.120s\n", status, (const char *)resp_buf);
+        }
+    }
+    unlock();
+    return status;
+}
+
 /* collection2v2 WriteRequest { username 1, set 2, items 3 { uri 1,
  * added_at 2, is_removed 3 } } to the "collection" set (Liked Songs). */
 int spotify_sp_like(const char *client_token, const char *access_token, const char *username,
@@ -1247,6 +1302,15 @@ int spotify_sp_search(const char *client_token, const char *access_token,
 {
     lock();
     int r = sp_search_unlocked(client_token, access_token, query, out, max);
+    unlock();
+    return r;
+}
+
+int spotify_sp_radio(const char *client_token, const char *access_token,
+                     const char *seed_id, const char *prev_ids, spotify_track *out, int max)
+{
+    lock();
+    int r = sp_radio_unlocked(client_token, access_token, seed_id, prev_ids, out, max);
     unlock();
     return r;
 }

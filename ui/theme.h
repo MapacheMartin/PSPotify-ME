@@ -33,6 +33,9 @@ typedef struct ui_theme {
      * folder, darkened by wallpaper_dim percent of the background color. */
     char wallpaper[48];
     int wallpaper_dim;
+    /* style = flat: filled icons (Phosphor's), a white play button, Settings
+     * icons without their color boxes and grey cover placeholders. */
+    int flat;
 } ui_theme;
 
 void theme_defaults(ui_theme *t);

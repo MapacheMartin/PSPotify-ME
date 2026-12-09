@@ -31,6 +31,7 @@ typedef enum {
     PREF_DENSITY,
     PREF_ANIMATIONS,
     PREF_CLOCK,
+    PREF_COMPACT_CLOCK,     /* the clock on the compact Now Playing too */
     PREF_HINTS,
     PREF_VISUALIZER,
     /* Layout */
@@ -50,12 +51,16 @@ typedef enum {
     PREF_SLEEP_ACTION,
     PREF_BATTERY,
     PREF_CPU,
+    PREF_AUTO_SLEEP,        /* sleep after a while with nothing playing */
+    PREF_AUTOPLAY,          /* similar songs after one played from Search */
     PREF_CONNECT,
     /* Controls */
     PREF_CONFIRM,
     PREF_LR,
     PREF_VOLUME_STEP,
     PREF_REMOTE,
+    PREF_HOLD_COMPACT,      /* HOLD shows the compact Now Playing */
+    PREF_SLIDE_LR,          /* PSP Go: L and R do nothing while the slide is closed */
     /* About */
     PREF_CHECK_UPDATES,
     /* Remembered between runs, changed elsewhere */

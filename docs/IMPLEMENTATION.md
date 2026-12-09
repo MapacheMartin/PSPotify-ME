@@ -20,6 +20,14 @@ the ME and the cache rules both follow.
 - `spotify/me_trampoline.S` runs the task on a 64 KB stack of its own. It
   sets Status.CU1 and clears FCSR for the call, and restores both afterwards:
   the firmware dispatcher guarantees neither a large stack nor a usable FPU.
+- When a track ends, the SC sends one more job with `release` set. It decodes
+  nothing: the ME invalidates the whole decoder memory in its D-cache. The
+  decoder memory (384 KB) is far larger than that cache, so the last decodes
+  leave dirty lines of it on the ME, and the firmware dispatcher never flushes
+  the ME cache between tasks. Without the release, one of those lines could
+  be evicted during the next track's first job (the trampoline's stack writes
+  come before the `first` invalidation) and overwrite the new setup in RAM.
+  The release is skipped after a timeout or a failed dispatch.
 - The SC pipelines the work: it plays frame N while the ME decodes N+1.
 - A timeout marks the app unsafe to exit (reboot only).
 - `verify_artifacts.py` rejects any `syscall` or `$gp` use in stb_vorbis,
@@ -64,6 +72,7 @@ values on CPU.
 | ME begins | Mapped ME D-cache invalidate of task; `sync` | Remove previous job's cached input/output |
 | ME RUNNING/finish | `sync`; mapped ME writeback of task | Make progress/results visible before firmware completes |
 | SC observation | SC D-cache invalidate of task; `sync` | Read ME's published values rather than old sentinels |
+| End of track (`release` job) | Mapped ME D-cache invalidate of the whole decoder memory | Leave no dirty decoder line on the ME that could later land on the next track's setup |
 | Firmware busy polling | SC invalidate of upstream's separate 64-byte status line | Observe actual ME return without changing busy flags |
 | Teardown | ME restore/writeback of saved instructions and ME I-cache invalidation; SC invalidate afterward | Remove pointers into the application before it is unloaded |
 

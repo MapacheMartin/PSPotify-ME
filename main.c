@@ -27,6 +27,7 @@
 #include "spotify/device_policy.h"
 #include "spotify/player.h"
 #include "spotify/ui.h"
+#include "spotify/wifi.h"
 #include <me-safe-task/me-stask.h>
 #include <me-safe-task/me-stask-kcall.h>
 #include "common.h"
@@ -53,7 +54,7 @@ _Static_assert(ME_CORE_T2_IMG_TABLE == 2 && ME_CORE_IMG_TABLE == 3,
 // Static application system RAM survives every asynchronous job.
 static SharedTask shared_task;
 static unsigned long codec_data[64] __attribute__((aligned(64)));
-static int dispatcher_ready, av_loaded, network_ready, unsafe_to_exit, power_locked;
+static int dispatcher_ready, av_loaded, unsafe_to_exit, power_locked;
 static volatile int exit_requested;
 typedef struct DeviceInfo {
     int model;
@@ -93,86 +94,6 @@ static int set_application_directory(int argc, char **argv)
     directory[length] = '\0';
     // The embedded bridge writes ./kcall.prx; never depend on launcher cwd.
     return sceIoChdir(directory);
-}
-
-static int network_probe(void)
-{
-    int ret = sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
-    if (ret < 0 && ret != (int)0x80110801) return ret;
-    ret = sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
-    if (ret < 0 && ret != (int)0x80110801) return ret;
-    ret = sceNetInit(0x20000, 0x20, 0x1000, 0x20, 0x1000);
-    if (ret < 0 && ret != (int)0x80410201) return ret;
-    ret = sceNetInetInit();
-    if (ret < 0 && ret != (int)0x80410201) return ret;
-    ret = sceNetResolverInit();
-    if (ret < 0 && ret != (int)0x80410201) return ret;
-    ret = sceNetApctlInit(0x1800, 0x30);
-    if (ret < 0 && ret != (int)0x80410201) return ret;
-    network_ready = 1;
-    memory_log("post-modules");
-
-    if (sceWlanGetSwitchState() == 0) {
-        log_printf("WARNING: WLAN switch is physically OFF!\n");
-    }
-
-    int valid_profiles[16];
-    int valid_count = 0;
-
-    for (int i = 1; i <= 10; ++i) {
-        if (sceUtilityCheckNetParam(i) == 0) {
-            valid_profiles[valid_count++] = i;
-        }
-    }
-    if (valid_count == 0 && sceUtilityCheckNetParam(0) == 0) {
-        valid_profiles[valid_count++] = 0;
-    }
-
-    if (valid_count == 0) {
-        log_printf("Wi-Fi: No profile found in PSP settings!\n");
-        return -112;
-    }
-
-    int connected_profile = -1;
-    for (int p = 0; p < valid_count; ++p) {
-        int prof = valid_profiles[p];
-        ret = sceNetApctlConnect(prof);
-        if (ret == 0) {
-            connected_profile = prof;
-            break;
-        }
-    }
-
-    if (connected_profile < 0) {
-        log_printf("Wi-Fi: Connect failed!\n");
-        return ret;
-    }
-
-    log_printf("Wi-Fi: Connecting (Profile %d)...", connected_profile);
-
-    for (unsigned int attempt = 0; attempt < 300u; ++attempt) {
-        int state = PSP_NET_APCTL_STATE_DISCONNECTED;
-        ret = sceNetApctlGetState(&state);
-        if (ret < 0) return ret;
-
-        if (state == PSP_NET_APCTL_STATE_GOT_IP) {
-            union SceNetApctlInfo info;
-            memset(&info, 0, sizeof info);
-            if (sceNetApctlGetInfo(8, &info) >= 0) {
-                log_printf(" OK! (IP: %s)\n", info.ip);
-            } else {
-                log_printf(" OK!\n");
-            }
-            return 0;
-        }
-        if (state == PSP_NET_APCTL_STATE_DISCONNECTED && attempt > 40u) {
-            log_printf(" Disconnected\n");
-            return -111;
-        }
-        sceKernelDelayThread(100000);
-    }
-    log_printf(" Timeout\n");
-    return -110;
 }
 
 // These callbacks run on SC in kernel mode through the embedded bridge PRX.
@@ -328,6 +249,51 @@ static int initialize(void)
                : device.model == 4 ? "PSP Go" : "PSP-3000", device.model);
     return 0;
 }
+
+/* The power switch. The power lock taken at start keeps the PSP awake;
+ * dropping it lets the switch's sleep go ahead. The Media Engine stays as
+ * it is: it keeps our code through a sleep, and handing it back first
+ * (dispatcher restored, codec unloaded) made the PSP fail to sleep and
+ * turn off. Nothing may be decoding. */
+static int me_before_sleep(void)
+{
+    if (power_locked) {
+        const int ret = scePowerUnlock(0);
+        report_return("sleep: power unlock", ret);
+        if (ret < 0) return ret;
+        power_locked = 0;
+    }
+    return 0;
+}
+
+static int me_after_sleep(void)
+{
+    const int ret = scePowerLock(0);
+    report_return("wake: power lock", ret);
+    if (ret < 0) return ret;
+    power_locked = 1;
+    return 0;
+}
+
+/* Start-up runs with the log off the screen. When it stops before the
+ * interface, say why in plain words, then what the log would need. */
+static void report_start_failure(int code)
+{
+    pspDebugScreenInit();
+    log_set_echo(1);
+    log_printf("PSPotify ME could not start.\n\n");
+    if (code == FAIL_TARGET)
+        log_printf("This PSP model or firmware is not supported.\n"
+                   "The Media Engine was left untouched.\n");
+    else if (code == FAIL_PATH)
+        log_printf("The app could not find its own folder.\n");
+    else
+        log_printf("Setting up the Media Engine failed (0x%08X).\n", (unsigned int)code);
+    log_printf("\nModel %d (%s), firmware 0x%08X, ME table %d\n", device.model,
+               generation(device.model), (unsigned int)device.firmware, device.table);
+    if (!log_enabled()) log_printf("For a full log, set debug = on in settings.ini.\n");
+}
+
 int main(int argc, char **argv)
 {
     pspDebugScreenInit();
@@ -345,24 +311,31 @@ int main(int argc, char **argv)
             init_result = sceKernelRegisterExitCallback(init_result);
         }
     }
+    /* The Media Engine set-up logs every step; keep that off the screen
+     * (it still reaches spotify.log in debug mode). */
+    log_set_echo(0);
     if (init_result >= 0) init_result = initialize();
     int quit_now = 0;
     if (init_result < 0) {
         log_printf("INIT FAIL: 0x%08X\n", (unsigned int)init_result);
-    } else if (network_probe() < 0) {
-        log_printf("NETWORK FAILED\n");
+        report_start_failure(init_result);
     } else {
-        memory_log("post-network");
-        http_init();
+        /* The interface brings up Wi-Fi itself, so it can show what it is
+         * doing and offer the PSP's connection dialog. */
+        spotify_ui_set_sleep_hooks(me_before_sleep, me_after_sleep);
         if (spotify_ui_run(&exit_requested) == PLAYER_ERR_ME_TIMEOUT) {
             /* A decode may still be running on the ME: never unload under it. */
             unsafe_to_exit = 1;
         } else {
             quit_now = 1;
         }
-        pspDebugScreenInit();
-        log_set_echo(1);
-        if (unsafe_to_exit) log_printf("Media Engine stopped responding.\n");
+        /* A normal quit goes straight back to the PSP menu; the text screen
+         * is only for when something needs the user. */
+        if (unsafe_to_exit) {
+            pspDebugScreenInit();
+            log_set_echo(1);
+            log_printf("Media Engine stopped responding.\n");
+        }
     }
     uint32_t previous_buttons = 0;
 controls:
@@ -391,6 +364,8 @@ controls:
         pspDebugScreenSetXY(0, 25);
         const int ret = meSafeTaskShutdownDispatcher(TIMEOUT_US);
         if (ret < 0) {
+            pspDebugScreenInit();
+            log_set_echo(1);
             log_printf("ME shutdown failed. START=reboot.\n");
             unsafe_to_exit = 1;
             exit_requested = 0;
@@ -399,15 +374,9 @@ controls:
         }
     }
     if (av_loaded) sceUtilityUnloadAvModule(PSP_AV_MODULE_AVCODEC);
-    if (network_ready) {
+    if (wifi_ready()) {
         http_term();
-        sceNetApctlDisconnect();
-        sceNetApctlTerm();
-        sceNetResolverTerm();
-        sceNetInetTerm();
-        sceNetTerm();
-        sceUtilityUnloadNetModule(PSP_NET_MODULE_INET);
-        sceUtilityUnloadNetModule(PSP_NET_MODULE_COMMON);
+        wifi_term();
     }
     if (power_locked) scePowerUnlock(0);
     log_printf("Exiting safely\n");

@@ -39,7 +39,7 @@ Requires **Spotify Premium**.
 | Untested | PSP-E1000 (Street) and anything else. Unknown models and Media Engine images refuse safely. Hardware feedback wanted. |
 | Firmware | 6.61 with ARK CFW. 6.60 is also accepted on the PSP-1000 (tested) and the PSP Go. The Media Engine bring-up refuses any other firmware. |
 | Memory | Works with the default memory layout; ARK's extra-memory (highmem) option is not needed. |
-| Network | A Wi-Fi profile saved in the PSP's network settings |
+| Network | A Wi-Fi connection saved in the PSP's network settings. The app tries each saved connection in turn, starting with the one that worked last time, and, if none works, opens the PSP's own connection dialog. With the WLAN switch off it waits for it |
 | Account | Spotify Premium |
 
 ## Install
@@ -56,14 +56,18 @@ Updating from an older version keeps your pairing. More detail, plus troubleshoo
 | Button | In a list | On Now Playing |
 |---|---|---|
 | ← / → | Change category | Change category |
-| ↑ / ↓ | Move (hold to scroll) | Volume |
+| ↑ / ↓ | Move (hold to scroll) | The app's volume |
 | ✕ | Open / play | Repeat: off, queue, track |
 | ○ | Back | — |
 | □ | Pause / resume (in Search: type a search) | Pause / resume |
 | △ | Song menu: add to queue, save to / remove from Liked Songs. On a playlist: pin it to the top | Shuffle |
-| SELECT | In Queue and Settings → Categories: pick a row up, then ↑/↓ to move it | — |
+| SELECT | In Queue and Settings → Categories: pick a row up, then ↑/↓ to move it | With Spotify Connect on: choose the device that plays; the PSP becomes its remote |
 | L / R | Tap: previous (restarts after 3 s) / next song. Hold: seek back / forward | Same |
-| START | Quit | Quit |
+| START | Menu: keep listening, see the controls, or quit | Same |
+| VOL − / + | The PSP's volume | Same |
+| ♪ | Next equalizer preset | Same |
+| Close the slide (PSP Go) | Now Playing on its own (with the clock if **Settings → Appearance → Clock on compact Now Playing** is on), until the slide opens again. **Settings → Controls → Closed slide: turn off L and R** (PSP Go only) stops the shoulders from skipping songs in a pocket | Same |
+| HOLD | Locks the buttons. With **Settings → Controls → HOLD: compact Now Playing**, also shows Now Playing on its own, as the closed slide does | Same |
 
 In Settings, ✕ or ← / → changes the selected option. **Settings → Controls** can swap ✕ and ○, make L/R only seek or only skip, and change the volume step. The headphone remote's play/pause and next/previous buttons work too (PSP-2000 and later).
 
@@ -78,9 +82,9 @@ In Settings, ✕ or ← / → changes the selected option. **Settings → Contro
 | Categories | Reorder (SELECT, ↑/↓) or hide (✕) the categories across the top |
 | Sound | Equalizer presets or your own five bands; same loudness for every song (Spotify's normalization values) |
 | Playback | Sleep timer, which pauses or turns the PSP off when it ends; battery saver (fewer frames while idle); CPU speed |
-| Controls | Confirm button, L/R behavior, volume step, headphone remote |
+| Controls | Confirm button, L/R behavior, volume step, headphone remote, compact Now Playing on HOLD; on the PSP Go, L and R with the slide closed |
 | About | The version, and updates: the app checks at start (you can turn that off) and asks before installing a new release in place, keeping the old EBOOT as `EBOOT.OLD`; it runs the next time you start the app |
-| Quit | Back to the PSP menu (START does the same) |
+| Quit | Back to the PSP menu (also in the START menu) |
 
 Everything is saved to `settings.ini` next to the EBOOT, which you can also edit by hand.
 
@@ -106,6 +110,7 @@ highlight = #FFFFFF      # title of the selected row (default: text)
 progress = #1ED760       # filled part of the progress bars (default: accent)
 player_bar = #1B1D24     # the mini player at the bottom (default: surface)
 icons = #F2F2F2          # the category icons (default: text)
+style = flat             # filled icons, a white play button, plain Settings icons (default: classic)
 wallpaper = wall.jpg     # a JPEG or PNG in the theme's folder
 wallpaper_dim = 40       # 0-100: how much of the background color lies over it
 ```
@@ -175,7 +180,7 @@ BL, SD, unknown images, partial inspection failures and unsupported firmware ref
 
 ### TODO
 
-- **Spotify Connect** (control the PSP from the Spotify apps): work in progress on the [`wip/spotify-connect`](https://github.com/Luxotick/PSPotify-ME/tree/wip/spotify-connect) branch.
+- **Spotify Connect** (control the PSP from the Spotify apps; **Settings → Playback → Spotify Connect**): experimental. When another device is already playing, the PSP becomes its remote by itself: Now Playing and Queue show that device's song and queue, and songs picked on the PSP play there. SELECT on Now Playing moves the music to another device or to the PSP. Moving or removing songs in another device's queue is not supported yet.
 - Add songs to playlists.
 - Keep queued songs when you start another list.
 - Search for artists, albums and playlists, not only songs.
@@ -184,6 +189,8 @@ BL, SD, unknown images, partial inspection failures and unsupported firmware ref
 ### Limitations
 
 - **Library limits:** up to 100 playlists and 500 songs per list; search shows up to 50 songs.
+- **Sleep:** the power switch puts the PSP to sleep: the music stops, and on waking the song is back, paused where it was (Wi-Fi reconnects on its own). **Settings → Playback → Sleep when nothing plays** (5 to 30 minutes, off by default) also puts it to sleep after that long with nothing playing and no button pressed. The XMB's own Auto Sleep does not apply: its idle timer is not available to the app.
+- **Autoplay:** a song played from Search is followed by similar songs from its Spotify radio, loaded in the background (Queue says so while they load). **Settings → Playback → Autoplay similar songs** turns it off: the search results follow instead.
 - **Text:** Latin letters, including Turkish and most European accents, display properly. Other scripts (Cyrillic, Greek, Japanese, …) show `?`.
 - **Errors:** a track that fails to play is skipped, and the screen says why (no Premium, not enough memory, no playable file). After three failures in a row playback stops.
 - **Long sessions:** sign-in tokens renew in the background every 50 minutes; a 4-hour session has been reported to play through.
@@ -227,7 +234,7 @@ The interface also builds as a PC program with mock data, for working on layout 
 | `spotify/webapi.c` | clienttoken, login5, OAuth, metadata, storage-resolve, library, search, recently played |
 | `spotify/handshake.c`, `login.c`, `shannon.c`, `dh.c`, `audiokey.c` | Access point protocol |
 | `spotify/http.c`, `tls.c`, `trust_anchors.h` | HTTP/1.1 client (with keep-alive) and TLS 1.2 (BearSSL) |
-| `spotify/connect.c` | Spotify Connect (built in, switched off; work in progress) |
+| `spotify/connect.c` | Spotify Connect (experimental) |
 | `tools/preview/` | The PC preview (SDL2) |
 | `themes/` | The bundled themes |
 | `certs/`, `scripts/gen_trust_anchors.py` | Bundled root certificates and the generator |
@@ -242,7 +249,7 @@ The interface also builds as a PC program with mock data, for working on layout 
 - [mcidclan](https://github.com/mcidclan): [psp-media-engine-custom-core](https://github.com/mcidclan/psp-media-engine-custom-core) and [psp-media-engine-safe-task](https://github.com/mcidclan/psp-media-engine-safe-task) (MIT). They make running code on the Media Engine possible.
 - [BearSSL](https://www.bearssl.org/) by Thomas Pornin (MIT).
 - [stb_vorbis, stb_image and stb_truetype](https://github.com/nothings/stb) by Sean Barrett (public domain / MIT).
-- [M PLUS Rounded 1c](https://github.com/coz-m/MPLUS_FONTS) by the M+ Project Authors (SIL Open Font License) and the [Lucide](https://lucide.dev) icons (ISC).
+- [M PLUS Rounded 1c](https://github.com/coz-m/MPLUS_FONTS) by the M+ Project Authors (SIL Open Font License), the [Lucide](https://lucide.dev) icons (ISC) and the filled [Phosphor](https://phosphoricons.com) icons (MIT).
 - [librespot](https://github.com/librespot-org/librespot): the reference for Spotify's protocols.
 - [Sonora](https://github.com/sonorahq/sonora): the idea for Cover colors and the context-resolve approach to search (ideas only; no code was taken).
 - [SDL2](https://www.libsdl.org/) (zlib license), for the PC preview only.

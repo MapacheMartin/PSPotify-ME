@@ -274,24 +274,14 @@ static void eq_configure(int preset, const volatile int *custom, unsigned int ra
     me_job.eq_on = 1;
 }
 
-static int me_dispatch(stb_vorbis *v, const uint8_t *data, size_t len, int first,
-                       int16_t *pcm)
+/* Hands me_job to the ME: a fresh sequence, READY, then out of the SC cache. */
+static int me_submit(void)
 {
-    /* The fetch thread wrote the input through the SC cache. */
-    sceKernelDcacheWritebackRange(data, len);
     me_job.magic = TASK_MAGIC;
     me_job.version = TASK_VERSION;
-    me_job.first = (uint32_t)first;
-    me_job.decoder = v;
     me_job.decoder_memory = vorbis_memory;
     me_job.decoder_memory_size = sizeof vorbis_memory;
-    me_job.data = data;
-    me_job.data_len = (int32_t)len;
-    me_job.pcm = pcm;
-    me_job.pcm_frames_cap = ME_VORBIS_MAX_FRAMES;
     me_job.used = me_job.frames = me_job.channels = 0;
-    me_job.flush = me_pending_flush;
-    me_pending_flush = 0;
     if (++me_sequence == 0) ++me_sequence;
     me_job.sequence = me_sequence;
     me_job.completed_sequence = 0;
@@ -301,6 +291,23 @@ static int me_dispatch(stb_vorbis *v, const uint8_t *data, size_t len, int first
     me_task.func = me_vorbis_task;
     me_task.param = &me_job;
     return meSafeTaskDispatch(&me_task);
+}
+
+static int me_dispatch(stb_vorbis *v, const uint8_t *data, size_t len, int first,
+                       int16_t *pcm)
+{
+    /* The fetch thread wrote the input through the SC cache. */
+    sceKernelDcacheWritebackRange(data, len);
+    me_job.first = (uint32_t)first;
+    me_job.release = 0;
+    me_job.decoder = v;
+    me_job.data = data;
+    me_job.data_len = (int32_t)len;
+    me_job.pcm = pcm;
+    me_job.pcm_frames_cap = ME_VORBIS_MAX_FRAMES;
+    me_job.flush = me_pending_flush;
+    me_pending_flush = 0;
+    return me_submit();
 }
 
 /* Returns 0 with me_job results valid, or a negative error. A timeout
@@ -325,6 +332,21 @@ static int me_collect(SceInt64 *wait_us)
     if (me_job.frames > 0)
         sceKernelDcacheInvalidateRange(me_job.pcm, ((uint32_t)me_job.frames * 4u + 63u) & ~63u);
     return 0;
+}
+
+/* Ends a track's use of vorbis_memory on the ME (see `release` in
+ * me_vorbis.h). Only call it with the ME idle: after a collect that did not
+ * time out. Returns 0, PLAYER_ERR_ME_TIMEOUT or another negative error. */
+static int me_release(SceInt64 *wait_us)
+{
+    me_job.first = 0;
+    me_job.release = 1;
+    me_job.data = NULL;
+    me_job.data_len = 0;
+    me_job.flush = 0;
+    const int ret = me_submit();
+    if (ret < 0) return ret;
+    return me_collect(wait_us);
 }
 
 static void report(const fetcher *f, const ring_state *ring, unsigned int rate,
@@ -485,7 +507,7 @@ int spotify_play_ogg(const char *urls, unsigned int url_stride, int url_count,
     }
 
     int ret = 0;
-    int me_used = 0;
+    int me_used = 0, me_dispatch_failed = 0;
     stb_vorbis *v = NULL;
     stb_vorbis_alloc alloc = { vorbis_memory, (int)sizeof vorbis_memory };
     size_t pos = SPOTIFY_OGG_HEADER, audio_start = SPOTIFY_OGG_HEADER;
@@ -614,6 +636,7 @@ int spotify_play_ogg(const char *urls, unsigned int url_stride, int url_count,
             ret = me_dispatch(v, f.buf + pos % f.ring, len, first, me_pcm[cur]);
             if (ret < 0) {
                 log_printf("PLAYER: ME dispatch 0x%08X\n", (unsigned int)ret);
+                me_dispatch_failed = 1;
                 goto out;
             }
             me_used = 1;
@@ -623,7 +646,12 @@ int spotify_play_ogg(const char *urls, unsigned int url_stride, int url_count,
                 ret = ring_push(&ring, me_pcm[cur ^ 1], prev_frames, output_volume(control, norm));
                 prev_frames = 0;
                 control->position_ms = (unsigned int)(ring.frames * 1000ull / info.sample_rate);
-                if (ret < 0) { me_collect(&me_wait_us); goto out; }
+                if (ret < 0) {
+                    /* Still wait for the ME, and report it if it hung. */
+                    if (me_collect(&me_wait_us) == PLAYER_ERR_ME_TIMEOUT)
+                        ret = PLAYER_ERR_ME_TIMEOUT;
+                    goto out;
+                }
             }
             if ((ret = me_collect(&me_wait_us)) < 0) goto out;
 
@@ -665,6 +693,16 @@ out:
     if (channel >= 0) {
         sceKernelDelayThread(50000);
         sceAudioSRCChRelease();
+    }
+    /* Before the next track's setup rewrites vorbis_memory, make the ME drop
+     * its lines of this track's decoder state. Skipped when the ME may still
+     * be running (timeout) or dispatching itself failed. */
+    if (me_used && !me_dispatch_failed && ret != PLAYER_ERR_ME_TIMEOUT) {
+        const int released = me_release(&me_wait_us);
+        if (released < 0) {
+            log_printf("PLAYER: ME release failed (%d)\n", released);
+            if (released == PLAYER_ERR_ME_TIMEOUT) ret = PLAYER_ERR_ME_TIMEOUT;
+        }
     }
     /* With caller-provided memory close() frees nothing; skip it once the ME
      * owns the decoder state so the SC never touches it again. */

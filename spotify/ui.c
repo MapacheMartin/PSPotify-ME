@@ -16,10 +16,14 @@
 #include "session.h"
 #include "site.h"
 #include "webapi.h"
+#include "wifi.h"
+#include <me-safe-task/me-stask.h>
+#include <me-safe-task/me-stask-kcall.h>
 #include <pspaudio.h>
 #include <pspctrl.h>
 #include <pspdisplay.h>
 #include <psphprm.h>
+#include <pspnet_apctl.h>
 #include <pspiofilemgr.h>
 #include <psppower.h>
 #include <psprtc.h>
@@ -28,6 +32,7 @@
 #include <pspthreadman.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <string.h>
 
 #define STBI_ONLY_JPEG
@@ -37,9 +42,10 @@
 #include "stb_image.h"
 
 /* Subset fonts linked in by scripts/ui_assets.py. */
-extern const unsigned char ui_font_regular[], ui_font_bold[], ui_font_xbold[], ui_font_icons[];
+extern const unsigned char ui_font_regular[], ui_font_bold[], ui_font_xbold[], ui_font_icons[],
+    ui_font_icons_filled[];
 extern const unsigned int ui_font_regular_len, ui_font_bold_len, ui_font_xbold_len,
-    ui_font_icons_len;
+    ui_font_icons_len, ui_font_icons_filled_len;
 
 #define MAX_PLAYLISTS 100
 #define MAX_TRACKS 500
@@ -91,6 +97,25 @@ static char search_text[128];
 static volatile unsigned search_req_seq, search_done_seq, search_shown_seq;
 static volatile int search_done_count;
 
+/* Autoplay after a song played from Search: the queue starts with that
+ * song alone and the loader adds its radio station (similar songs), like
+ * Spotify. If the station cannot be loaded, the other results follow,
+ * without other versions of the same song. */
+#define RADIO_BATCH 50
+#define RADIO_PREV 40            /* ids sent as prev_tracks */
+static spotify_track radio_found[RADIO_BATCH];
+static spotify_track radio_fallback[MAX_RESULTS];
+static int radio_fallback_count;
+static char radio_seed[24];
+static char radio_prev[RADIO_PREV * 23 + 1];
+static volatile unsigned radio_req_seq, radio_done_seq, radio_shown_seq;
+static volatile int radio_done_count;
+static int radio_key = 1;          /* the queue_key it belongs to; 1: none */
+static int radio_batches;          /* batches added to this queue */
+static int radio_exhausted;        /* the station had nothing new */
+static int radio_resume;           /* the queue ran out while loading */
+static unsigned radio_plays;
+
 /* ------------------------------------------------------------ playback */
 
 /* Play queue: a copy of the list a track was started from, so browsing
@@ -113,6 +138,24 @@ static volatile int last_error;    /* why the last track could not play */
 /* Set by the player thread, shown once by the UI thread. */
 static volatile int list_ended, keys_refused;
 
+/* The network watch (net_thread): NET_LOST while it reconnects on its own,
+ * NET_ASK once that failed and the user is asked. The player waits while
+ * it is not NET_OK instead of failing track after track. */
+enum { NET_OK, NET_LOST, NET_ASK };
+static volatile int net_state = NET_OK;
+/* net_retry: try again now. net_abort: stop trying (the PSP's dialog is
+ * about to run, or the app is closing). net_busy: a reconnect is running. */
+static volatile int net_retry, net_abort, net_busy;
+/* The WLAN switch is off: nothing is tried until it is on again. */
+static volatile int net_switch_off;
+
+/* The power switch: the PSP sleeps once the music has stopped. */
+static int (*sleep_before)(void), (*sleep_after)(void);
+static volatile int power_switch, power_suspending, power_resumed;
+static int slide_closed;               /* PSP Go, as handle_slide last saw it */
+static volatile int power_info;        /* what the callback said; 0: our own timer */
+static SceInt64 power_quiet_until;     /* switch events right after waking */
+
 /* Play order over the queue: identity, or a shuffle that starts with the
  * track the user picked. Repeat: 0 off, 1 the queue, 2 the current track. */
 static int order[MAX_TRACKS];
@@ -120,6 +163,10 @@ static volatile int order_len;
 /* Songs added with "Add to queue": appended to queue[] and slotted into the
  * play order right after the playing one (after earlier additions). */
 static unsigned char queued[MAX_TRACKS];
+/* Spotify's name for the song's place in its list, when another device gave
+ * it; queue_mixed: there are songs here that are not in queue_uri's list. */
+static char queue_uid[MAX_TRACKS][CONNECT_UID];
+static int queue_mixed;
 
 /* The Queue category: what plays next, in play order (queue[] indices). */
 #define QUEUE_VIEW 100
@@ -131,11 +178,36 @@ static int queue_shown_current = -2;
 /* The song a △ menu was opened for, and what its items do. */
 enum {
     MENU_ADD, MENU_LIKE, MENU_UNLIKE, MENU_PLAY_NOW, MENU_REMOVE, MENU_PIN, MENU_UNPIN,
-    MENU_UPDATE, MENU_UPDATE_LATER, MENU_QUIT, MENU_QUIT_LATER
+    MENU_UPDATE, MENU_UPDATE_LATER, MENU_QUIT, MENU_QUIT_LATER, MENU_CLOSE, MENU_CONTROLS,
+    MENU_NET_DIALOG, MENU_NET_RETRY, MENU_DEVICE_SELF, MENU_DEVICE
 };
 static spotify_track menu_track;
 static int menu_actions[UI_MENU_ITEMS];
 static int menu_queue_row;
+static connect_device menu_devices[UI_MENU_ITEMS];
+static connect_next menu_next;      /* the row of another device's queue */
+static int menu_is_next;
+
+/* The PSP as the remote of another device (the one that plays, or one picked
+ * with SELECT on Now Playing): Now Playing and Queue show what that device
+ * plays, the buttons control it and songs picked here play there. */
+static int remote_on;
+static int remote_settled;          /* that device is the active one by now */
+static SceInt64 remote_since;
+static connect_device remote_device;
+static connect_cluster cluster;     /* the UI thread's copy */
+static unsigned int cluster_seen;
+static int remote_follow = 1;       /* follow another device once it plays */
+static connect_next remote_next[CONNECT_NEXT_MAX];      /* that device's queue */
+static int remote_next_count;
+static unsigned int remote_next_seen;
+static int queue_is_remote;         /* the Queue category shows it */
+static int local_volume = 80;       /* the PSP's own; xmb.volume may be the other device's */
+/* What Now Playing shows: a queue index (-2: look again) and the song. */
+static int shown_index = -2;
+static char shown_id[24];
+static int shown_remote;            /* 1 name only, 2 with details; 0 look again */
+static void mark_playing(const char *id);
 static int menu_playlist;           /* playlists[] index of a Playlists row */
 
 /* Liked Songs edits run on the loader thread. */
@@ -168,6 +240,8 @@ static unsigned int rng_state = 0x9E3779B9u;
 static int seek_preview_ms = -1, seek_steps;
 /* Set after a system dialog held the UI loop, so frame stats skip that gap. */
 static int skip_frame_timing;
+/* HOME's exit request, for screens that wait for a button outside the loop. */
+static volatile int *exit_flag;
 
 /* ------------------------------------------------------------ cover */
 
@@ -188,11 +262,10 @@ static char cover_tex_id[24];
 static char theme_names[MAX_THEMES][32];
 static uint32_t theme_swatch[MAX_THEMES];   /* accent, shown in Settings */
 static int theme_count, theme_active = -1;
-/* Spotify Connect is work in progress (branch wip/spotify-connect): built
- * in but switched off, and without its Settings row, unless
- * PSPOTIFY_CONNECT is 1. */
+/* Spotify Connect: 1 shows its Settings row and turns it on by default, 0
+ * leaves it built in but switched off. */
 #ifndef PSPOTIFY_CONNECT
-#define PSPOTIFY_CONNECT 0
+#define PSPOTIFY_CONNECT 1
 #endif
 /* Settings: level 0 lists the groups, level 1 the rows of the open one. */
 static ui_row group_rows[PREF_GROUPS + 1];
@@ -323,6 +396,123 @@ static void on_pair_code(const char *code)
     render_gu_end();
 }
 
+/* ------------------------------------------------------------ Wi-Fi */
+
+/* Behind the PSP's connection dialog: the app's background and name. */
+static void draw_brand_background(void)
+{
+    const ui_theme *t = &xmb.theme;
+    r_rect(0, 0, 480, 272, t->bg);
+    font_draw(FONT_XBOLD, 20, 24, 18, t->accent, "PSPotify ME");
+}
+
+/* A message with "✕ Try again  START Exit" under it. Returns 1 for try
+ * again, 0 for exit (START or HOME). Buttons held on entry are ignored. */
+static int ask_retry(const char *line1, const char *line2)
+{
+    const ui_theme *t = &xmb.theme;
+    const unsigned ok_icon = prefs[PREF_CONFIRM] ? ICON_CIRCLE : ICON_CROSS;
+    const unsigned ok_button = prefs[PREF_CONFIRM] ? PSP_CTRL_CIRCLE : PSP_CTRL_CROSS;
+    unsigned held = ~0u;
+    for (;;) {
+        render_gu_begin();
+        draw_brand_background();
+        float w = font_width(FONT_BOLD, 15, line1);
+        font_draw(FONT_BOLD, 15, (480 - w) / 2, 108, t->text, line1);
+        if (line2) {
+            w = font_width(FONT_REGULAR, 12, line2);
+            font_draw(FONT_REGULAR, 12, (480 - w) / 2, 134, t->dim, line2);
+        }
+        const float hints = 13 + font_width(FONT_REGULAR, 12, "Try again") + 24 +
+                            font_width(FONT_REGULAR, 12, "START  Exit");
+        float x = (480 - hints) / 2;
+        font_icon(ok_icon, 12, x, 186, t->text);
+        x += 15;
+        x += font_draw(FONT_REGULAR, 12, x, 184, t->text, "Try again") + 24;
+        font_draw(FONT_REGULAR, 12, x, 184, t->text, "START  Exit");
+        render_gu_end();
+
+        SceCtrlData pad;
+        sceCtrlPeekBufferPositive(&pad, 1);
+        const unsigned pressed = pad.Buttons & ~held;
+        held = pad.Buttons;
+        if (pressed & ok_button) return 1;
+        if ((pressed & PSP_CTRL_START) || (exit_flag && *exit_flag)) return 0;
+    }
+}
+
+/* The saved Wi-Fi connection that worked last, tried first at start
+ * (settings.ini: wifi_profile). */
+static int saved_profile = -1;
+static void save_settings(void);
+
+/* The WLAN switch is off: say so, and go on by itself once it is turned on.
+ * Returns 0 (on), or -1 for exit (START or HOME). */
+static int wait_for_switch(void)
+{
+    if (wifi_switch_on()) return 0;
+    log_printf("Wi-Fi: the WLAN switch is off; waiting for it\n");
+    const ui_theme *t = &xmb.theme;
+    unsigned held = ~0u;
+    for (;;) {
+        render_gu_begin();
+        draw_brand_background();
+        static const char line1[] = "Wi-Fi is off";
+        static const char line2[] = "Turn on the WLAN switch to connect.";
+        float w = font_width(FONT_BOLD, 15, line1);
+        font_draw(FONT_BOLD, 15, (480 - w) / 2, 108, t->text, line1);
+        w = font_width(FONT_REGULAR, 12, line2);
+        font_draw(FONT_REGULAR, 12, (480 - w) / 2, 134, t->dim, line2);
+        w = font_width(FONT_REGULAR, 12, "START  Exit");
+        font_draw(FONT_REGULAR, 12, (480 - w) / 2, 184, t->text, "START  Exit");
+        render_gu_end();
+        if (wifi_switch_on()) {
+            log_printf("Wi-Fi: the WLAN switch is on\n");
+            sceKernelDelayThread(500000);   /* the radio starts up */
+            return 0;
+        }
+        SceCtrlData pad;
+        sceCtrlPeekBufferPositive(&pad, 1);
+        const unsigned pressed = pad.Buttons & ~held;
+        held = pad.Buttons;
+        if ((pressed & PSP_CTRL_START) || (exit_flag && *exit_flag)) return -1;
+    }
+}
+
+/* Wi-Fi with the interface already on screen: every saved connection in
+ * turn, then the PSP's own connection dialog until one works or the user
+ * gives up. Returns 0 when online. */
+static int connect_network(void)
+{
+    frame_message("Starting Wi-Fi\xE2\x80\xA6", NULL);
+    int ret;
+    while ((ret = wifi_init()) < 0) {
+        log_printf("Wi-Fi: network start failed (0x%08X)\n", (unsigned int)ret);
+        if (!ask_retry("Could not start the network", NULL)) return ret;
+    }
+    memory_log("post-modules");
+    for (;;) {
+        if (wait_for_switch() < 0) return -1;
+        ret = wifi_connect_saved(exit_flag, on_status);
+        if (ret == 0) break;
+        if (exit_flag && *exit_flag) return -1;
+        if (ret == WIFI_SWITCH_OFF) continue;   /* turned off meanwhile */
+        /* None of them worked (or there is none): let the user pick one or
+         * see what is wrong in the system's dialog. */
+        log_printf("Wi-Fi: opening the connection dialog (%d)\n", ret);
+        ret = wifi_dialog(draw_brand_background, prefs[PREF_CONFIRM]);
+        if (ret == 0) break;
+        const char *why = !wifi_switch_on()
+            ? "Turn on the WLAN switch, then try again."
+            : "Saved connections are in Settings \xE2\x86\x92 Network Settings.";
+        if (!ask_retry("No Wi-Fi connection", why)) return -1;
+    }
+    memory_log("post-network");
+    /* Next start tries this one first. */
+    if (wifi_last_profile() >= 0 && wifi_last_profile() != saved_profile) save_settings();
+    return 0;
+}
+
 /* ------------------------------------------------------------ themes */
 
 static void theme_file(int i, char *out, size_t cap)
@@ -388,6 +578,8 @@ static void retint(int instant)
     if (prefs[PREF_COVER_COLORS] && have_palette) theme_tint(&base_theme, &cover_colors, &target);
     xmb.theme_target = target;
     if (instant) xmb.theme = target;
+    /* Screens drawn before the interface (Wi-Fi) follow it too. */
+    font_icons_filled(target.flat);
 }
 
 static void apply_style(void)
@@ -403,6 +595,7 @@ static void apply_style(void)
     static const int steps[] = { 2, 5, 10 };
     st->volume_step = steps[prefs[PREF_VOLUME_STEP]];
     st->visualizer = prefs[PREF_VISUALIZER];
+    st->compact_clock = prefs[PREF_COMPACT_CLOCK];
     control.visualizer = prefs[PREF_VISUALIZER];
     prebake_pending = 1;
 }
@@ -623,6 +816,7 @@ static void fill_options(void)
                      theme_wallpaper[k] ? " \xC2\xB7 has a wallpaper" : "");
             r->icon = ICON_PALETTE;
             r->color = theme_swatch[k];
+            r->swatch = 1;
             r->playing = k == theme_active;
             option_view[n++] = k;
         }
@@ -633,7 +827,7 @@ static void fill_options(void)
             copy_text(r->title, sizeof r->title, "Couldn't reach the theme site");
             copy_text(r->subtitle, sizeof r->subtitle, "Check the Wi-Fi \xC2\xB7 select to try again");
             r->icon = ICON_IMAGES;
-            r->color = 0xFF3A3F4Au;
+            r->color = UI_ROW_OFF;
             option_view[n++] = -1;
         }
         const int busy = site_req_seq != site_done_seq && site_job == SITE_THEME;
@@ -649,6 +843,7 @@ static void fill_options(void)
                      gallery[i].has_wallpaper ? " \xC2\xB7 wallpaper" : "");
             r->icon = installed ? ICON_PALETTE : ICON_DOWNLOAD;
             r->color = gallery[i].accent;
+            r->swatch = 1;
             r->playing = installed;
             option_view[n++] = i;
         }
@@ -688,7 +883,7 @@ static void fill_options(void)
         copy_text(r->title, sizeof r->title, pref_info(PREF_CHECK_UPDATES)->label);
         copy_text(r->subtitle, sizeof r->subtitle, pref_value_name(PREF_CHECK_UPDATES));
         r->icon = ICON_INFO;
-        r->color = prefs[PREF_CHECK_UPDATES] ? xmb.theme_target.accent : 0xFF3A3F4Au;
+        r->color = prefs[PREF_CHECK_UPDATES] ? xmb.theme_target.accent : UI_ROW_OFF;
         option_view[n++] = 1;
     } else if (g == PREF_GROUP_CATEGORIES) {
         for (int i = 0; i < UI_CATS; ++i) {
@@ -699,7 +894,7 @@ static void fill_options(void)
             copy_text(r->subtitle, sizeof r->subtitle, c == UI_CAT_SETTINGS ? "Always shown"
                       : cat_hidden[c] ? "Hidden" : "Shown");
             r->icon = cat_icon[c];
-            r->color = cat_hidden[c] && c != UI_CAT_SETTINGS ? 0xFF3A3F4Au : xmb.theme_target.accent;
+            r->color = cat_hidden[c] && c != UI_CAT_SETTINGS ? UI_ROW_OFF : xmb.theme_target.accent;
             option_view[n++] = c;
         }
     } else {
@@ -744,6 +939,10 @@ static void fill_settings(void)
     fill_options();
 }
 
+/* The app's own volume (not the system's), kept in settings.ini. */
+static int saved_volume = 80;
+static void set_volume(int pct);
+
 static void save_settings(void)
 {
     char path[300];
@@ -759,7 +958,14 @@ static void save_settings(void)
         fprintf(f, "%s%s%s", i ? "," : "", cat_hidden[cat_all[i]] ? "-" : "", cat_tokens[cat_all[i]]);
     fprintf(f, "\npinned = ");
     for (int i = 0; i < pinned_count; ++i) fprintf(f, "%s%s", i ? "," : "", pinned[i]);
-    fprintf(f, "\n# on: write spotify.log for bug reports (from the next start)\n"
+    saved_volume = local_volume;
+    fprintf(f, "\n# The app's volume, 0-100 (the PSP's own volume is separate)\n"
+               "volume = %d\n", saved_volume);
+    if (wifi_last_profile() >= 0) saved_profile = wifi_last_profile();
+    if (saved_profile >= 0)
+        fprintf(f, "# The saved Wi-Fi connection tried first (PSP Network Settings)\n"
+                   "wifi_profile = %d\n", saved_profile);
+    fprintf(f, "# on: write spotify.log for bug reports (from the next start)\n"
                "debug = %s\n", log_enabled() ? "on" : "off");
     fclose(f);
 }
@@ -813,6 +1019,7 @@ static void load_settings(void)
     path_in_app(path, sizeof path, "settings.ini");
     prefs_defaults();
     pref_set_shown(PREF_CONNECT, PSPOTIFY_CONNECT);
+    pref_set_shown(PREF_SLIDE_LR, spotify_device_model == 4);   /* PSP Go */
     prefs[PREF_CONNECT] = PSPOTIFY_CONNECT;
     FILE *f = fopen(path, "r");
     int has_debug = 0, has_new_keys = 0;
@@ -824,11 +1031,15 @@ static void load_settings(void)
             else if (!strcmp(key, "categories")) { read_categories(value); has_new_keys = 1; }
             else if (!strcmp(key, "pinned")) read_pins(value);
             else if (!strcmp(key, "debug")) has_debug = 1;   /* read by log_init */
+            else if (!strcmp(key, "volume")) saved_volume = atoi(value);
+            else if (!strcmp(key, "wifi_profile")) saved_profile = atoi(value);
             else prefs_read(key, value);
         }
         fclose(f);
     }
     if (!PSPOTIFY_CONNECT) prefs[PREF_CONNECT] = 0;
+    set_volume(saved_volume);
+    wifi_prefer(saved_profile);
     log_printf("UI: settings read\n");
     apply_equalizer();
     apply_style();
@@ -989,6 +1200,19 @@ static int loader_thread(SceSize args, void *argp)
             like_done_seq = like_seq;
             continue;
         }
+        unsigned radio_seq = radio_req_seq;
+        if (radio_seq != radio_done_seq) {
+            static char seed[sizeof radio_seed], prev[sizeof radio_prev];
+            copy_text(seed, sizeof seed, radio_seed);
+            copy_text(prev, sizeof prev, radio_prev);
+            memset(radio_found, 0, sizeof radio_found);
+            int n = spotify_sp_radio(ctx.client_token, ctx.access_token, seed, prev,
+                                     radio_found, RADIO_BATCH);
+            if (n > 0) spotify_sp_track_details(ctx.client_token, ctx.access_token, radio_found, n);
+            radio_done_count = n;
+            radio_done_seq = radio_seq;
+            continue;
+        }
         unsigned search_seq = search_req_seq;
         if (search_seq != search_done_seq) {
             static char query[128];
@@ -1102,6 +1326,8 @@ static int queue_add(const spotify_track *t)
     if (q >= MAX_TRACKS) return -1;
     queue[q] = *t;
     queued[q] = 1;
+    queue_uid[q][0] = '\0';
+    queue_mixed = 1;
     int at = order_position(current_index) + 1;
     while (at < order_len && queued[order[at]]) ++at;
     memmove(&order[at + 1], &order[at], sizeof order[0] * (size_t)(order_len - at));
@@ -1131,6 +1357,77 @@ static void queue_move(int row, int dir)
     ++queue_version;
 }
 
+/* ------------------------------------------------------------ autoplay */
+
+/* A title without its version: "Song - Remastered 2011", "Song (Live)"
+ * and "Song [Mono]" are all "Song". */
+static size_t base_title_len(const char *name)
+{
+    size_t n = strlen(name);
+    const char *cut[] = { " - ", " (", " [" };
+    for (size_t k = 0; k < sizeof cut / sizeof cut[0]; ++k) {
+        const char *p = strstr(name, cut[k]);
+        if (p && p != name && (size_t)(p - name) < n) n = (size_t)(p - name);
+    }
+    return n;
+}
+
+static int same_song(const spotify_track *a, const spotify_track *b)
+{
+    if (!strcmp(a->id, b->id)) return 1;
+    if (!a->name[0] || !b->name[0] || strcmp(a->artist, b->artist)) return 0;
+    const size_t la = base_title_len(a->name), lb = base_title_len(b->name);
+    if (la != lb) return 0;
+    for (size_t k = 0; k < la; ++k)
+        if (tolower((unsigned char)a->name[k]) != tolower((unsigned char)b->name[k])) return 0;
+    return 1;
+}
+
+static int radio_loading(void)
+{
+    return queue_key == radio_key && radio_done_seq != radio_req_seq;
+}
+
+/* Asks the loader for the next songs of the station, leaving out the
+ * last RADIO_PREV songs of the queue. */
+static void radio_request(void)
+{
+    size_t n = 0;
+    radio_prev[0] = '\0';
+    for (int i = queue_len > RADIO_PREV ? queue_len - RADIO_PREV : 0; i < queue_len; ++i) {
+        if (strlen(queue[i].id) != 22 || n + 24 > sizeof radio_prev) continue;
+        if (n) radio_prev[n++] = ',';
+        memcpy(radio_prev + n, queue[i].id, 22);
+        n += 22;
+        radio_prev[n] = '\0';
+    }
+    ++radio_req_seq;
+    ++queue_version;            /* Queue shows that more is loading */
+    log_printf("UI: autoplay asks for songs like %s\n", radio_seed);
+}
+
+/* Adds the songs not in the queue yet (no other versions either) to its end.
+ * Returns how many were added. */
+static int radio_append(const spotify_track *t, int count)
+{
+    int added = 0;
+    for (int i = 0; i < count && queue_len < MAX_TRACKS; ++i) {
+        int dup = !t[i].id[0];
+        for (int k = 0; k < queue_len && !dup; ++k) dup = same_song(&queue[k], &t[i]);
+        if (dup) continue;
+        const int q = queue_len;
+        queue[q] = t[i];
+        queued[q] = 0;
+        queue_uid[q][0] = '\0';
+        queue_mixed = 1;
+        order[order_len] = q;
+        order_len = order_len + 1;
+        queue_len = q + 1;
+        ++added;
+    }
+    return added;
+}
+
 /* ------------------------------------------------------------ player thread */
 
 static int player_thread(SceSize args, void *argp)
@@ -1146,6 +1443,16 @@ static int player_thread(SceSize args, void *argp)
         }
         request_index = -1;
         current_index = idx;
+        if (net_state != NET_OK) {
+            /* Offline: wait for the network rather than fail this track and
+             * the ones after it. Another pick still takes over. */
+            play_state = PS_LOADING;
+            log_printf("UI: player waits for the network\n");
+            while (net_state != NET_OK && !player_quit && request_index < 0)
+                sceKernelDelayThread(200000);
+            if (player_quit) break;
+            if (request_index >= 0) continue;
+        }
         log_printf("UI: player starts queue[%d] %s\n", idx, queue[idx].id);
         control.stop = 0;
         control.paused = 0;
@@ -1160,7 +1467,10 @@ static int player_thread(SceSize args, void *argp)
         int upcoming = next_index(idx, 1);
         if (upcoming >= 0 && upcoming != idx) spotify_ctx_prefetch(&ctx, queue[upcoming].id);
 
-        int ret = spotify_ctx_play(&ctx, queue[idx].id, &control);
+        /* Its own copy: the UI may replace the queue while this loads. */
+        char track_id[sizeof queue[idx].id];
+        copy_text(track_id, sizeof track_id, queue[idx].id);
+        int ret = spotify_ctx_play(&ctx, track_id, &control);
         log_printf("UI: track %d ended (%d)\n", idx, ret);
         if (ret == PLAYER_ERR_ME_TIMEOUT) {
             me_dead = 1;
@@ -1170,6 +1480,16 @@ static int player_thread(SceSize args, void *argp)
         if (player_quit) break;
         if (request_index >= 0) { failures = 0; continue; }   /* user picked another */
         if (ret == PLAYER_STOPPED) { play_state = PS_IDLE; continue; }
+        if (ret < 0 && (net_state != NET_OK || !wifi_online())) {
+            /* The network went away, not the track: play it again once it is
+             * back, from where it stopped. */
+            log_printf("UI: track %d failed offline; it plays again when online\n", idx);
+            if (control.position_ms > 1000) start_at_ms = control.position_ms;
+            request_index = idx;
+            play_state = PS_LOADING;
+            sceKernelDelayThread(1000000);
+            continue;
+        }
         if (ret < 0) {
             /* Unplayable track: skip ahead, but give up after a few in a row. */
             last_error = ret;
@@ -1194,9 +1514,37 @@ static int player_thread(SceSize args, void *argp)
     return 0;
 }
 
+/* Back to the PSP's own player. */
+static void remote_leave(void)
+{
+    if (!remote_on) return;
+    log_printf("UI: no longer a remote\n");
+    remote_on = 0;
+    connect_watch(0);
+    xmb.volume = local_volume;
+    seek_preview_ms = -1;
+    seek_steps = 0;
+    shown_index = -2;
+    shown_remote = 0;
+    /* Queue: sync_state lists the PSP's own again. */
+    queue_is_remote = 0;
+    queue_shown_current = -2;
+    xmb.lists[UI_CAT_QUEUE][0].count = 0;
+    xmb.lists[UI_CAT_QUEUE][0].loading = 0;
+    xmb.lists[UI_CAT_QUEUE][0].header[0] = '\0';
+    xmb.sel[UI_CAT_QUEUE][0] = 0;
+    if (current_index < 0) {
+        xmb.now.active = 0;
+        shown_id[0] = '\0';
+        mark_playing(NULL);
+    }
+}
+
 static void start_track(int queue_idx)
 {
     if (queue_idx < 0 || queue_idx >= queue_len) return;
+    remote_leave();             /* it plays here */
+    remote_follow = 0;          /* until the other device gave playback up */
     request_index = queue_idx;
     control.stop = 1;           /* ends the current track, if any */
 }
@@ -1210,10 +1558,16 @@ static void play_from(const spotify_track *tracks, int count, int idx, int key, 
     if (queue_key != key || queue_len != count) {
         control.stop = 1;
         request_index = -1;
-        while (play_state == PS_LOADING && current_index >= 0 && !me_dead)
+        /* Let a track that is about to start see the stop, but never hang the
+         * UI on one stuck loading (a reconnect on a bad network); the player
+         * resolves from its own copy of the id. */
+        for (int waited = 0; play_state == PS_LOADING && current_index >= 0 && !me_dead &&
+                             waited < 50; ++waited)
             sceKernelDelayThread(10000);
         memcpy(queue, tracks, sizeof tracks[0] * (size_t)count);
         memset(queued, 0, sizeof queued);
+        memset(queue_uid, 0, sizeof queue_uid);
+        queue_mixed = 0;
         queue_len = count;
         queue_key = key;
         copy_text(queue_name, sizeof queue_name, name);
@@ -1223,10 +1577,85 @@ static void play_from(const spotify_track *tracks, int count, int idx, int key, 
     start_track(idx);
 }
 
+/* UI thread: takes a finished batch, and asks for more near the end. */
+static void radio_update(void)
+{
+    if (queue_key != radio_key) return;
+    if (radio_done_seq == radio_req_seq && radio_shown_seq != radio_done_seq) {
+        radio_shown_seq = radio_done_seq;
+        const int n = radio_done_count;
+        int added = n > 0 ? radio_append(radio_found, n) : 0;
+        if (n <= 0 && radio_batches == 0) {
+            log_printf("UI: autoplay unavailable (%d); the search results follow\n", n);
+            added = radio_append(radio_fallback, radio_fallback_count);
+            radio_exhausted = 1;
+        } else {
+            log_printf("UI: autoplay added %d of %d songs\n", added, n);
+            if (added == 0) radio_exhausted = 1;
+        }
+        ++radio_batches;
+        ++queue_version;
+        if (radio_resume) {
+            radio_resume = 0;
+            const int next = next_index(current_index, 0);
+            if (added && next >= 0 && next != current_index) start_track(next);
+            else ui_toast(&xmb, "End of the list");
+        }
+        return;
+    }
+    if (!radio_loading() && !radio_exhausted && current_index >= 0 &&
+        order_position(current_index) >= order_len - 3 && queue_len < MAX_TRACKS)
+        radio_request();
+}
+
+/* A song picked here while another device plays: it plays there, with its
+ * list (uri, or "" for just the song). Returns 0 when it is for this PSP. */
+static int play_there(const spotify_track *t, const char *uri)
+{
+    if (!remote_on || !connect_online()) return 0;
+    if (!remote_settled) {
+        ui_toast(&xmb, "Still connecting\xE2\x80\xA6");
+        return 1;
+    }
+    connect_next song;
+    memset(&song, 0, sizeof song);
+    song.track = *t;
+    song.has_details = t->has_cover;
+    char text[80];
+    snprintf(text, sizeof text, "Playing on %s", remote_device.name);
+    ui_toast(&xmb, connect_send_song(CONNECT_TX_PLAY, remote_device.id, uri, &song)
+                       ? text : "Not connected: try again");
+    return 1;
+}
+
+/* A song from Search: with autoplay, it alone and then its radio; without,
+ * the whole result list as before. */
+static void play_search(int i)
+{
+    const int count = search_done_count;
+    if (i < 0 || i >= count || play_there(&found[i], "")) return;
+    if (!prefs[PREF_AUTOPLAY]) {
+        play_from(found, count, i, -10 - (int)search_done_seq, "Search", "");
+        return;
+    }
+    radio_fallback_count = 0;
+    for (int k = 0; k < count; ++k)
+        if (k != i) radio_fallback[radio_fallback_count++] = found[k];
+    const int key = -1000000 - (int)(++radio_plays % 1000000u);
+    radio_key = key;
+    radio_batches = 0;
+    radio_exhausted = 0;
+    radio_resume = 0;
+    copy_text(radio_seed, sizeof radio_seed, found[i].id);
+    play_from(&found[i], 1, 0, key, "Search", "");
+    radio_request();
+}
+
 static void set_volume(int pct)
 {
-    xmb.volume = pct < 0 ? 0 : pct > 100 ? 100 : pct;
-    control.volume = PSP_AUDIO_VOLUME_MAX * xmb.volume / 100;
+    local_volume = pct < 0 ? 0 : pct > 100 ? 100 : pct;
+    if (!remote_on) xmb.volume = local_volume;
+    control.volume = PSP_AUDIO_VOLUME_MAX * local_volume / 100;
 }
 
 /* ------------------------------------------------------------ images */
@@ -1353,6 +1782,7 @@ typedef struct thumb_slot {
     unsigned last_used;     /* last frame the row was on screen */
     unsigned first_wanted;  /* frame it was first asked for */
     int priority;           /* rows from the selected one; lower goes first */
+    int round;              /* an artist: cut to a circle, like its placeholder */
 } thumb_slot;
 
 /* Rows must stay on screen this many frames before their cover is fetched,
@@ -1384,7 +1814,7 @@ static void forget_texture(const r_tex *tex)
 }
 
 /* The texture for url if it is loaded; otherwise queues it. UI thread. */
-static r_tex *thumb_for(const char *url, int priority)
+static r_tex *thumb_for(const char *url, int priority, int round)
 {
     if (!url[0] || thumb_lock < 0) return NULL;
     sceKernelWaitSema(thumb_lock, 1, NULL);
@@ -1418,6 +1848,7 @@ static r_tex *thumb_for(const char *url, int priority)
         s->state = THUMB_WANTED;
         s->last_used = s->first_wanted = frame_no;
         s->priority = priority;
+        s->round = round;
     }
     sceKernelSignalSema(thumb_lock, 1);
     return tex;
@@ -1431,6 +1862,9 @@ static void upload_thumb(void)
     sceKernelWaitSema(thumb_lock, 1, NULL);
     thumb_slot *s = &thumbs[slot];
     if (s->state == THUMB_LOADING) {
+        /* The corners of the placeholder it replaces (xmb.c draw_cover:
+         * 6 px on a 44 px row, 4 px on a 28 px one). */
+        cover_round(thumb_px, THUMB, s->round ? THUMB / 2.0f : THUMB * 0.14f);
         s->tex = r_tex_create(THUMB, THUMB, thumb_px, 1);
         s->state = s->tex ? THUMB_READY : THUMB_FAILED;
     }
@@ -1509,14 +1943,16 @@ static void assign_thumbs(void)
             } else if (cat == UI_CAT_RECENT) {
                 if (ctx_tracks[i].has_thumb) image_url(ctx_tracks[i].thumb, url, sizeof url);
             } else if (cat == UI_CAT_QUEUE) {
-                const spotify_track *t = &queue[queue_view[i]];
+                const spotify_track *t = queue_is_remote ? &remote_next[i].track
+                                                         : &queue[queue_view[i]];
                 if (t->has_thumb) image_url(t->thumb, url, sizeof url);
             } else {
                 const spotify_track *t = cat == UI_CAT_LIKED ? &liked[i]
                                        : cat == UI_CAT_SEARCH ? &found[i] : &opened[i];
                 if (t->has_thumb) image_url(t->thumb, url, sizeof url);
             }
-            list->rows[i].cover = thumb_for(url, i > center ? i - center : center - i);
+            list->rows[i].cover = thumb_for(url, i > center ? i - center : center - i,
+                                            list->rows[i].round);
         }
     }
 }
@@ -1549,6 +1985,85 @@ static void mark_playing(const char *id)
     if (search_shown_seq == search_done_seq)
         for (int i = 0; i < results->count; ++i)
             found_rows[i].playing = id && !strcmp(found[i].id, id);
+}
+
+/* Queue while the PSP is a remote: what plays next on the other device. */
+static void show_remote_queue(void)
+{
+    static unsigned int shown_seq;
+    static int shown_settled;
+    static char shown_name[sizeof remote_device.name];
+    if (queue_is_remote && shown_seq == remote_next_seen && shown_settled == remote_settled &&
+        !strcmp(shown_name, remote_device.name))
+        return;
+    if (!queue_is_remote) {
+        xmb.sel[UI_CAT_QUEUE][0] = 0;
+        if (xmb.cat == UI_CAT_QUEUE) xmb.moving = 0;
+    }
+    queue_is_remote = 1;
+    shown_seq = remote_next_seen;
+    shown_settled = remote_settled;
+    copy_text(shown_name, sizeof shown_name, remote_device.name);
+    ui_list *ql = &xmb.lists[UI_CAT_QUEUE][0];
+    const int count = remote_settled ? remote_next_count : 0;
+    for (int i = 0; i < count; ++i) {
+        const spotify_track *t = &remote_next[i].track;
+        track_rows(t, 1, &queue_rows[i]);
+        if (!t->name[0]) copy_text(queue_rows[i].title, sizeof queue_rows[i].title, "\xE2\x80\xA6");
+        if (!strcmp(remote_next[i].provider, "queue")) {
+            char sub[96];
+            snprintf(sub, sizeof sub, "Queued \xC2\xB7 %.80s", t->artist);
+            copy_text(queue_rows[i].subtitle, sizeof queue_rows[i].subtitle, sub);
+        }
+    }
+    snprintf(ql->header, sizeof ql->header, "Up next on %s \xC2\xB7 %d songs", remote_device.name,
+             count);
+    ql->rows = queue_rows;
+    ql->count = count;
+    ql->loading = !remote_settled;
+    ql->movable = 0;
+    if (xmb.sel[UI_CAT_QUEUE][0] >= count) xmb.sel[UI_CAT_QUEUE][0] = count ? count - 1 : 0;
+}
+
+/* Now Playing while the PSP is a remote: the other device's song. */
+static void show_remote(ui_now *n)
+{
+    const spotify_track *t = &cluster.track;
+    const int known = remote_settled && (t->id[0] || t->name[0]);
+    const int shown = known && cluster.has_details ? 2 : 1;
+    const char *id = known ? t->id : "";
+    if (shown != shown_remote || strcmp(shown_id, id) != 0) {
+        shown_remote = shown;
+        copy_text(shown_id, sizeof shown_id, id);
+        n->color = row_color(id);
+        n->cover = NULL;
+        mark_playing(id[0] ? id : NULL);
+        if (shown == 2) {
+            cover_request = *t;
+            ++cover_request_seq;
+        }
+    }
+    copy_text(n->title, sizeof n->title, known ? (t->name[0] ? t->name : "\xE2\x80\xA6")
+                                        : remote_settled ? "Nothing is playing" : remote_device.name);
+    copy_text(n->artist, sizeof n->artist, known ? t->artist : "");
+    copy_text(n->album, sizeof n->album, known ? t->album : "");
+    n->from[0] = '\0';
+    if (remote_settled)
+        snprintf(n->device, sizeof n->device, known ? "Playing on %s" : "Connected to %s",
+                 remote_device.name);
+    else copy_text(n->device, sizeof n->device, "Connecting\xE2\x80\xA6");
+    copy_text(n->next, sizeof n->next,
+              known && remote_next_count > 0 ? remote_next[0].track.name : "");
+    n->active = 1;
+    n->loading = !remote_settled;
+    n->dur_ms = known ? t->duration_ms : 0;
+    n->pos_ms = known ? connect_position(&cluster) : 0;
+    n->paused = !remote_settled || !cluster.playing;
+    n->shuffle = cluster.shuffle;
+    n->repeat = cluster.repeat;
+    for (int b = 0; b < PLAYER_BANDS; ++b) n->spectrum[b] *= 0.9f;
+    n->seeking = seek_preview_ms >= 0;
+    if (n->seeking) n->pos_ms = (unsigned int)seek_preview_ms;
 }
 
 /* Picks up finished list loads and covers, and mirrors the player state. */
@@ -1615,11 +2130,13 @@ static void sync_state(void)
         if (playing >= 0 && playing < queue_len) mark_playing(queue[playing].id);
     }
 
-    static int shown_index = -2;
-    static char shown_id[24];
     int idx = current_index;
     ui_now *n = &xmb.now;
-    if (idx >= 0 && idx < queue_len) {
+    n->remote = prefs[PREF_CONNECT] && connect_online();
+    if (remote_on) {
+        show_remote(n);
+        show_remote_queue();
+    } else if (idx >= 0 && idx < queue_len) {
         const spotify_track *t = &queue[idx];
         if (idx != shown_index || strcmp(shown_id, t->id) != 0) {
             shown_index = idx;
@@ -1634,13 +2151,15 @@ static void sync_state(void)
             ++cover_request_seq;
         }
         n->active = 1;
-        n->remote = connect_online();
+        if (n->remote) snprintf(n->device, sizeof n->device, "Playing on %s", connect_name());
+        else n->device[0] = '\0';
         n->dur_ms = t->duration_ms;
         n->pos_ms = control.position_ms;
         n->paused = control.paused;
         n->loading = play_state == PS_LOADING && control.position_ms == 0;
+        copy_text(n->album, sizeof n->album, t->album);
         if (play_state == PS_ERROR)
-            copy_text(n->album, sizeof n->album,
+            copy_text(n->from, sizeof n->from,
                       last_error == PLAYER_ERR_NO_MEMORY ? "Couldn't play: not enough memory"
                       : last_error == SESSION_KEY_REFUSED ? "Spotify refused this track for this account"
                       : last_error <= -4 && last_error > -10
@@ -1648,7 +2167,7 @@ static void sync_state(void)
                           : last_error == -2 ? "No playable version of this track"
                           : "Couldn't play this track");
         else
-            snprintf(n->album, sizeof n->album, "From %s", queue_name);
+            snprintf(n->from, sizeof n->from, "From %s", queue_name);
         int upcoming = next_index(idx, 1);
         copy_text(n->next, sizeof n->next,
                   upcoming >= 0 && upcoming != idx ? queue[upcoming].name : "");
@@ -1675,7 +2194,13 @@ static void sync_state(void)
                 }
                 ++count;
             }
-            snprintf(ql->header, sizeof ql->header, "Up next \xC2\xB7 %d songs", count);
+            ql->loading = radio_loading();
+            if (ql->loading)
+                snprintf(ql->header, sizeof ql->header,
+                         count ? "Up next \xC2\xB7 %d songs \xC2\xB7 loading similar songs\xE2\x80\xA6"
+                               : "Up next \xC2\xB7 loading similar songs\xE2\x80\xA6", count);
+            else
+                snprintf(ql->header, sizeof ql->header, "Up next \xC2\xB7 %d songs", count);
             ql->rows = queue_rows;
             ql->count = count;
             ql->movable = 1;
@@ -1699,6 +2224,7 @@ static void sync_state(void)
         cover_pending = 0;
     }
     n->cover = cover_tex && !strcmp(cover_tex_id, shown_id) ? cover_tex : NULL;
+    n->cover_loading = !n->cover && (cover_request_seq != cover_done_seq || cover_pending);
 
     if (like_done_seq != like_seen_seq && like_done_seq == like_req_seq) {
         like_seen_seq = like_done_seq;
@@ -1734,9 +2260,11 @@ static void sync_state(void)
     }
 
     site_finished();
+    radio_update();
     if (list_ended) {
         list_ended = 0;
-        ui_toast(&xmb, "End of the list");
+        if (radio_loading()) radio_resume = 1;     /* plays on once the songs are in */
+        else ui_toast(&xmb, "End of the list");
     }
     if (keys_refused) {
         keys_refused = 0;
@@ -1803,6 +2331,14 @@ static void utf16_to_utf8(const unsigned short *in, char *out, size_t cap)
     out[n] = '\0';
 }
 
+/* Behind the system's dialogs (keyboard, connection): the app, darkened so
+ * their white text reads on any theme. */
+static void draw_app_dimmed(void)
+{
+    ui_draw(&xmb);
+    r_rect(0, 0, 480, 272, 0xB0000000u);
+}
+
 /* Asks for a line of text with the system's on-screen keyboard, drawn over
  * the UI. Returns 1 with the text in out (UTF-8) when the user entered one. */
 static int ask_text(const char *title, char *out, size_t cap)
@@ -1828,10 +2364,13 @@ static int ask_text(const char *title, char *out, size_t cap)
     params.base.size = sizeof params;
     sceUtilityGetSystemParamInt(PSP_SYSTEMPARAM_ID_INT_LANGUAGE, &params.base.language);
     params.base.buttonSwap = prefs[PREF_CONFIRM] ? PSP_UTILITY_ACCEPT_CIRCLE : PSP_UTILITY_ACCEPT_CROSS;
-    params.base.graphicsThread = 0x11;
-    params.base.accessThread = 0x13;
-    params.base.fontThread = 0x12;
-    params.base.soundThread = 0x10;
+    /* Below the player (0x22), the stream fetch (0x24) and the access
+     * point keepalive (0x26): at the usual 0x10-0x13 the dialog's font and
+     * drawing work took the CPU from the audio, which skipped. */
+    params.base.graphicsThread = 0x29;
+    params.base.accessThread = 0x2B;
+    params.base.fontThread = 0x2A;
+    params.base.soundThread = 0x28;
     params.datacount = 1;
     params.data = &data;
     if (sceUtilityOskInitStart(&params) < 0) {
@@ -1841,7 +2380,7 @@ static int ask_text(const char *title, char *out, size_t cap)
     for (int done = 0, seen = 0; !done; ) {
         sync_state();
         render_gu_begin();
-        ui_draw(&xmb);
+        draw_app_dimmed();
         render_gu_finish();
         int status = sceUtilityOskGetStatus();
         if (status != PSP_UTILITY_DIALOG_NONE) seen = 1;
@@ -1866,6 +2405,62 @@ static int ask_text(const char *title, char *out, size_t cap)
     return out[0] != '\0';
 }
 
+/* START → Controls: every button on one card over the interface, following
+ * the Controls settings (confirm button, L/R). Any of ✕ ○ START closes it. */
+static void show_controls(void)
+{
+    const ui_theme *t = &xmb.theme;
+    const int swap = prefs[PREF_CONFIRM];
+    const unsigned ok = swap ? ICON_CIRCLE : ICON_CROSS, back = swap ? ICON_CROSS : ICON_CIRCLE;
+    const char *lr = prefs[PREF_LR] == UI_LR_SEEK ? "Hold: seek back / forward"
+                   : prefs[PREF_LR] == UI_LR_SKIP ? "Previous / next song"
+                   : "Previous / next song; hold: seek";
+    const struct { unsigned icon; const char *key, *what; } rows[] = {
+        { 0, "\xE2\x86\x90 \xE2\x86\x92", "Change category" },
+        { 0, "\xE2\x86\x91 \xE2\x86\x93", "Move (hold to scroll); volume on Now Playing" },
+        { ok, NULL, "Open / play; repeat on Now Playing" },
+        { back, NULL, "Back" },
+        { ICON_SQUARE, NULL, "Pause / resume; in Search: type a search" },
+        { ICON_TRIANGLE, NULL, "Song menu; pin a playlist; shuffle on Now Playing" },
+        { 0, "L  R", lr },
+        { 0, "SELECT", "Queue, Categories: move a row; Now Playing: devices" },
+        { 0, "START", "This menu: controls or quit" },
+        { 0, "VOL - +", "PSP volume (the app's: \xE2\x86\x91 \xE2\x86\x93 on Now Playing)" },
+        { ICON_MUSIC, NULL, "Next equalizer preset" },
+    };
+    const int count = (int)(sizeof rows / sizeof rows[0]);
+    const uint32_t shade = (t->bg & 0x00FFFFFFu) | 0xB0000000u;
+    unsigned held = ~0u;
+    for (int closing = 0; ; ) {
+        sync_state();
+        render_gu_begin();
+        ui_draw(&xmb);
+        r_rect(0, 0, 480, 272, shade);
+        draw_round_rect(16, 14, 448, 244, 10, t->surface);
+        font_draw(FONT_XBOLD, 15, 32, 24, t->text, "Controls");
+        for (int i = 0; i < count; ++i) {
+            const float y = 50 + (float)i * 16;
+            if (rows[i].icon) font_icon(rows[i].icon, 12, 34, y + 2, t->accent);
+            else font_draw(FONT_BOLD, 11, 32, y, t->accent, rows[i].key);
+            font_draw_fit(FONT_REGULAR, 11, 100, y, t->text, rows[i].what, 350);
+        }
+        font_icon(back, 12, 32, 238, t->dim);
+        font_draw(FONT_REGULAR, 11, 47, 236, t->dim, "Close");
+        render_gu_end();
+
+        SceCtrlData pad;
+        sceCtrlPeekBufferPositive(&pad, 1);
+        const unsigned closers = PSP_CTRL_CROSS | PSP_CTRL_CIRCLE | PSP_CTRL_START;
+        const unsigned pressed = pad.Buttons & ~held;
+        held = pad.Buttons;
+        if (exit_flag && *exit_flag) break;
+        if (pressed & closers) closing = 1;
+        /* Leave once the button is up again, or the list would see it. */
+        if (closing && !(held & closers)) break;
+    }
+    skip_frame_timing = 1;
+}
+
 static void start_search(void)
 {
     char text[128];
@@ -1886,6 +2481,71 @@ static void start_search(void)
 /* A new queue key for every Connect play: the apps may resend a context. */
 static int connect_key = -100000;
 
+/* Music moved here from another device: the songs after this one keep that
+ * device's order, with those that are not in the list (added by hand, or
+ * autoplay). */
+static void keep_remote_order(int idx, const connect_next *next, int count)
+{
+    static unsigned char used[MAX_TRACKS];
+    static int next_order[MAX_TRACKS];
+    const int at = order_position(idx);
+    const int repeat = prefs[PREF_REPEAT];
+    /* Repeating one song, a device may list only that one. */
+    if (count < 0 || at < 0 || (count == 0 && repeat == 2)) return;
+    memset(used, 0, sizeof used);
+    int n = 0;
+    for (int i = 0; i <= at; ++i) {
+        /* Repeating the list, the songs before this one come again after the
+         * last: once in the order is enough. */
+        int again = 0;
+        for (int k = 0; k < count && repeat == 1 && i < at && !again; ++k)
+            again = strcmp(next[k].provider, "queue") && !strcmp(next[k].track.id, queue[order[i]].id);
+        if (again) continue;
+        next_order[n++] = order[i];
+        used[order[i]] = 1;
+    }
+    const int here = n - 1;
+    for (int i = 0; i < count && n < MAX_TRACKS; ++i) {
+        const connect_next *s = &next[i];
+        const int by_hand = !strcmp(s->provider, "queue");
+        int q = -1;
+        for (int k = 0; k < queue_len && q < 0 && !by_hand; ++k)
+            if (!used[k] && !strcmp(queue[k].id, s->track.id)) q = k;
+        if (q < 0) {
+            if (queue_len >= MAX_TRACKS || !s->has_details) continue;
+            q = queue_len;
+            queue[q] = s->track;
+            queued[q] = (unsigned char)by_hand;
+            queue_len = q + 1;
+            queue_mixed = 1;
+        }
+        copy_text(queue_uid[q], sizeof queue_uid[q], s->uid);
+        used[q] = 1;
+        next_order[n++] = q;
+    }
+    /* Devices tell only the first 50 or so of a long queue; a shorter one is
+     * all there is. */
+    for (int i = at + 1; i < order_len && n < MAX_TRACKS && count >= 45; ++i)
+        if (!used[order[i]]) next_order[n++] = order[i];
+    memcpy(order, next_order, sizeof order[0] * (size_t)n);
+    order_len = n;
+    ++queue_version;
+    log_printf("UI: kept the other device's order (%d songs next)\n", order_len - here - 1);
+}
+
+/* The queue entry an app picked: by its key, else the next one with that id. */
+static int upcoming_index(int key, const char *id)
+{
+    const int at = order_position(current_index);
+    int found_at = -1;
+    for (int i = at + 1; i < order_len; ++i) {
+        if (strcmp(queue[order[i]].id, id) != 0) continue;
+        if (order[i] == key) return key;
+        if (found_at < 0) found_at = order[i];
+    }
+    return found_at;
+}
+
 static void handle_connect(void)
 {
     connect_command c;
@@ -1897,6 +2557,10 @@ static void handle_connect(void)
         start_at_ms = c.position_ms;
         start_paused = c.paused;
         play_from(c.tracks, c.count, c.index, connect_key--, "Spotify Connect", c.context_uri);
+        if (c.index >= 0 && c.index < c.count) {
+            copy_text(queue_uid[c.index], sizeof queue_uid[c.index], c.uid);
+            keep_remote_order(c.index, c.next, c.next_count);
+        }
         connect_command_done();
         break;
     case CONNECT_PAUSE:
@@ -1906,8 +2570,13 @@ static void handle_connect(void)
     case CONNECT_RESUME:
         control.paused = 0;
         break;
-    case CONNECT_NEXT:
-        start_track(next_index(current_index, 0));
+    case CONNECT_NEXT: {
+        const int picked = c.track.id[0] ? upcoming_index(c.value, c.track.id) : -1;
+        start_track(picked >= 0 ? picked : next_index(current_index, 0));
+        break;
+    }
+    case CONNECT_ADD:
+        if (current_index >= 0 && queue_add(&c.track) == 0) ui_toast(&xmb, "Added to queue");
         break;
     case CONNECT_PREV:
         start_track(control.position_ms > 3000 ? current_index : prev_index(current_index));
@@ -1939,6 +2608,8 @@ static void report_connect(void)
     s.active = idx >= 0 && idx < queue_len && play_state != PS_IDLE;
     if (s.active) {
         copy_text(s.track_id, sizeof s.track_id, queue[idx].id);
+        copy_text(s.uid, sizeof s.uid, queue_uid[idx]);
+        s.queued = queued[idx];
         copy_text(s.context_uri, sizeof s.context_uri, queue_uri);
         s.position_ms = control.position_ms;
         s.duration_ms = queue[idx].duration_ms;
@@ -1946,8 +2617,247 @@ static void report_connect(void)
     }
     s.shuffle = prefs[PREF_SHUFFLE];
     s.repeat = prefs[PREF_REPEAT];
-    s.volume = xmb.volume;
+    s.volume = local_volume;
+    /* The queue too, for the apps' view of it. */
+    static unsigned int sent_version = ~0u;
+    static int sent_current = -2;
+    if (queue_version != sent_version || idx != sent_current) {
+        static connect_upcoming list[CONNECT_UPCOMING];
+        int n = 0;
+        sent_version = queue_version;
+        sent_current = idx;
+        for (int at = order_position(idx) + 1; idx >= 0 && at < order_len && n < CONNECT_UPCOMING; ++at) {
+            const int q = order[at];
+            if (strlen(queue[q].id) != 22) continue;
+            copy_text(list[n].id, sizeof list[n].id, queue[q].id);
+            copy_text(list[n].uid, sizeof list[n].uid, queue_uid[q]);
+            list[n].key = q;
+            list[n++].queued = queued[q];
+        }
+        connect_report_next(list, n);
+    }
     connect_report(&s);
+}
+
+/* ------------------------------------------------------------ the PSP as a remote */
+
+/* SELECT on Now Playing: this PSP and the account's other devices. */
+static void open_devices(void)
+{
+    if (!prefs[PREF_CONNECT]) {
+        ui_toast(&xmb, "Settings \xE2\x86\x92 Playback: turn on Spotify Connect");
+        return;
+    }
+    if (!connect_online()) {
+        ui_toast(&xmb, "Spotify Connect is still connecting");
+        return;
+    }
+    connect_refresh();          /* for the next time, if one is missing */
+    connect_cluster_state(&cluster_seen, &cluster);
+    if (cluster.device_count == 0 && !remote_on) {
+        ui_toast(&xmb, "No other device: open Spotify on one");
+        return;
+    }
+    const char *items[UI_MENU_ITEMS];
+    int n = 0, sel = 0;
+    items[n] = "This PSP";
+    menu_actions[n++] = MENU_DEVICE_SELF;
+    for (int i = 0; i < cluster.device_count && n < UI_MENU_ITEMS; ++i) {
+        menu_devices[n] = cluster.devices[i];
+        items[n] = menu_devices[n].name;
+        if (remote_on && !strcmp(cluster.devices[i].id, remote_device.id)) sel = n;
+        menu_actions[n++] = MENU_DEVICE;
+    }
+    ui_menu_open(&xmb, items, n);
+    xmb.menu.sel = sel;
+    if (cluster.other_active)
+        snprintf(xmb.menu.title, sizeof xmb.menu.title, "Playing on %s", cluster.devices[0].name);
+    else
+        snprintf(xmb.menu.title, sizeof xmb.menu.title, "Play on");
+}
+
+static int track_playing(void);
+
+/* Moves what plays here to another device. The list itself when it goes on
+ * just as here; else (shuffled, songs added, a search's radio) the song and
+ * the ones after it, or that device would start the list over. */
+static int send_music(const char *device_id)
+{
+    static connect_list l;
+    const int idx = current_index;
+    int at = order_position(idx);
+    if (idx < 0 || idx >= queue_len || at < 0 || remote_on || cluster.other_active)
+        return connect_send(CONNECT_TX_TRANSFER, device_id, 0);
+    const int listed = !strncmp(queue_uri, "spotify:", 8) &&
+                       strncmp(queue_uri, "spotify:track:", 14) != 0 &&
+                       strlen(queue_uri) < sizeof l.context_uri - 1;
+    int whole = listed && !queue_mixed && order_len == queue_len;
+    for (int i = at; i < order_len && whole; ++i) whole = order[i] == i;
+    memset(&l, 0, sizeof l);
+    if (listed) copy_text(l.context_uri, sizeof l.context_uri, queue_uri);
+    l.whole = whole;
+    for (; at < order_len && l.count < CONNECT_LIST_MAX; ++at) {
+        const spotify_track *t = &queue[order[at]];
+        if (strlen(t->id) == 22) copy_text(l.ids[l.count++], sizeof l.ids[0], t->id);
+    }
+    /* Repeating the list: then the ones before it again. */
+    const int song_at = order_position(idx);
+    for (at = 0; prefs[PREF_REPEAT] == 1 && at < song_at && l.count < CONNECT_LIST_MAX; ++at) {
+        const spotify_track *t = &queue[order[at]];
+        if (strlen(t->id) == 22) copy_text(l.ids[l.count++], sizeof l.ids[0], t->id);
+    }
+    l.position_ms = (int)control.position_ms;
+    l.paused = control.paused;
+    l.repeat = prefs[PREF_REPEAT];
+    return connect_send_list(device_id, &l);
+}
+
+static void remote_pick(const connect_device *d)
+{
+    const int active = cluster.other_active && !strcmp(cluster.devices[0].id, d->id);
+    if (!active && !send_music(d->id)) {
+        ui_toast(&xmb, "Not connected: try again");
+        return;
+    }
+    log_printf("UI: remote of another device (%s)\n", active ? "already playing" : "moving there");
+    remote_on = 1;
+    remote_follow = 0;
+    remote_settled = active;
+    remote_since = sceKernelGetSystemTimeWide();
+    remote_device = *d;
+    xmb.volume = d->volume;
+    seek_preview_ms = -1;
+    seek_steps = 0;
+    shown_remote = 0;
+    connect_watch(1);
+    connect_refresh();
+}
+
+static void remote_pick_self(void)
+{
+    if (!cluster.other_active) {
+        remote_leave();
+        return;
+    }
+    /* The song starts here once Spotify hands it over (CONNECT_PLAY). */
+    ui_toast(&xmb, connect_send(CONNECT_TX_TRANSFER, "", 0) ? "Moving to this PSP\xE2\x80\xA6"
+                                                            : "Not connected: try again");
+}
+
+/* Every frame: follows the device that plays. */
+static void follow_cluster(void)
+{
+    static SceInt64 gone_since;
+    connect_cluster_state(&cluster_seen, &cluster);
+    connect_next_songs(&remote_next_seen, remote_next, &remote_next_count);
+    const int failed = connect_send_failed();
+    if (failed) {
+        ui_toast(&xmb, failed == 2 ? "Spotify can't shuffle this" : "The device did not take that");
+        if (remote_on && !remote_settled) remote_leave();
+    }
+    if (!cluster.other_active) remote_follow = 1;
+    /* Another device plays, at start or later, and nothing plays here. */
+    if (!remote_on && remote_follow && cluster.other_active && cluster.playing &&
+        prefs[PREF_CONNECT] && connect_online() && !track_playing()) {
+        char text[80];
+        snprintf(text, sizeof text, "Playing on %s", cluster.devices[0].name);
+        remote_pick(&cluster.devices[0]);
+        ui_toast(&xmb, text);
+    }
+    if (!remote_on) return;
+    if (!prefs[PREF_CONNECT]) {
+        remote_leave();
+        return;
+    }
+    /* That device was closed, or nothing plays anywhere any more. */
+    if (cluster.other_active || !remote_settled || !connect_online())
+        gone_since = sceKernelGetSystemTimeWide();
+    else if ((SceInt64)sceKernelGetSystemTimeWide() - gone_since > 5ll * 1000 * 1000) {
+        remote_leave();
+        return;
+    }
+    if (!remote_settled) {
+        if (cluster.other_active && !strcmp(cluster.devices[0].id, remote_device.id)) {
+            remote_settled = 1;
+        } else if ((SceInt64)sceKernelGetSystemTimeWide() - remote_since > 20ll * 1000 * 1000) {
+            ui_toast(&xmb, "The device did not answer");
+            remote_leave();
+        }
+    } else if (cluster.self_active) {
+        remote_leave();         /* the music came back here */
+    }
+    if (remote_on && remote_settled && cluster.other_active) {
+        remote_device = cluster.devices[0];     /* also when it moved to a third one */
+        xmb.volume = remote_device.volume;
+    }
+}
+
+/* Jumps to a song of the other device's queue. */
+static void skip_there(const connect_next *song)
+{
+    if (!remote_on || !remote_settled ||
+        !connect_send_song(CONNECT_TX_SKIP_TO, remote_device.id, "", song))
+        ui_toast(&xmb, "Not connected: try again");
+}
+
+static void remote_toggle(void)
+{
+    connect_send(cluster.playing ? CONNECT_TX_PAUSE : CONNECT_TX_RESUME, remote_device.id, 0);
+}
+
+/* Restarts the song if it has been playing a while, else goes back. */
+static void remote_prev(void)
+{
+    if (connect_position(&cluster) > 3000) connect_send(CONNECT_TX_SEEK, remote_device.id, 0);
+    else connect_send(CONNECT_TX_PREV, remote_device.id, 0);
+}
+
+/* The player's buttons, for the other device. Returns 1 when taken. */
+static int remote_event(const ui_event *e)
+{
+    if (!remote_on) return 0;
+    const char *id = remote_device.id;
+    const int ready = remote_settled && connect_online();
+    switch (e->type) {
+    case UI_EV_PAUSE:
+    case UI_EV_NEXT:
+    case UI_EV_PREV:
+    case UI_EV_SHUFFLE:
+    case UI_EV_REPEAT:
+        if (!ready) {
+            ui_toast(&xmb, "Still connecting\xE2\x80\xA6");
+            return 1;
+        }
+        if (e->type == UI_EV_PAUSE) remote_toggle();
+        else if (e->type == UI_EV_NEXT) connect_send(CONNECT_TX_NEXT, id, 0);
+        else if (e->type == UI_EV_PREV) remote_prev();
+        else if (e->type == UI_EV_SHUFFLE) connect_send(CONNECT_TX_SHUFFLE, id, !cluster.shuffle);
+        else connect_send(CONNECT_TX_REPEAT, id, (cluster.repeat + 1) % 3);
+        break;
+    case UI_EV_VOLUME:
+        /* follow_cluster shows the device's volume again if this fails. */
+        if (ready && remote_device.can_volume) connect_send(CONNECT_TX_VOLUME, id, e->value);
+        else if (ready) ui_toast(&xmb, "Its volume can only be changed there");
+        break;
+    case UI_EV_SEEK: {
+        if (e->value == 0) {
+            if (ready && seek_preview_ms >= 0) connect_send(CONNECT_TX_SEEK, id, seek_preview_ms);
+            seek_preview_ms = -1;
+            seek_steps = 0;
+            break;
+        }
+        if (!ready) break;
+        if (seek_preview_ms < 0) seek_preview_ms = (int)connect_position(&cluster);
+        seek_preview_ms += e->value * (seek_steps++ < 8 ? 5000 : 15000);
+        const int end = (int)cluster.track.duration_ms - 2000;
+        if (seek_preview_ms > end) seek_preview_ms = end;
+        if (seek_preview_ms < 0) seek_preview_ms = 0;
+        break;
+    }
+    default:
+        return 0;
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------ △ menu */
@@ -1964,7 +2874,8 @@ static const spotify_track *row_track(int cat, int level, int i)
         return &found[i];
     if (cat == UI_CAT_RECENT && level == 1 && ctx_shown_seq == ctx_done_seq && i < ctx_done_count)
         return &ctx_tracks[i];
-    if (cat == UI_CAT_QUEUE && i < xmb.lists[UI_CAT_QUEUE][0].count) return &queue[queue_view[i]];
+    if (cat == UI_CAT_QUEUE && i < xmb.lists[UI_CAT_QUEUE][0].count)
+        return queue_is_remote ? &remote_next[i].track : &queue[queue_view[i]];
     return NULL;
 }
 
@@ -1990,13 +2901,17 @@ static void options_menu(const ui_event *e)
     if (!t) return;
     menu_track = *t;
     menu_queue_row = e->index;
+    menu_is_next = e->category == UI_CAT_QUEUE && queue_is_remote;
+    if (menu_is_next) menu_next = remote_next[e->index];
     const char *items[UI_MENU_ITEMS];
     int n = 0;
     if (e->category == UI_CAT_QUEUE) {
         items[n] = "Play now";
         menu_actions[n++] = MENU_PLAY_NOW;
-        items[n] = "Remove from queue";
-        menu_actions[n++] = MENU_REMOVE;
+        if (!menu_is_next) {
+            items[n] = "Remove from queue";
+            menu_actions[n++] = MENU_REMOVE;
+        }
     } else {
         items[n] = "Add to queue";
         menu_actions[n++] = MENU_ADD;
@@ -2009,6 +2924,317 @@ static void options_menu(const ui_event *e)
         menu_actions[n++] = MENU_LIKE;
     }
     ui_menu_open(&xmb, items, n);
+}
+
+/* ------------------------------------------------------------ network watch */
+
+/* Failed connections in a row (with Wi-Fi up) before joining again. */
+#define NET_FAILS_BEFORE_RECONNECT 4
+/* While the user is asked: try again on its own this often. */
+#define NET_ASK_RETRY_US (30ull * 1000 * 1000)
+
+static int net_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    SceUInt64 asked_at = 0;
+    while (!player_quit) {
+        sceKernelDelayThread(500000);
+        if (player_quit || net_abort) continue;
+        if (!wifi_switch_on()) {
+            /* Nothing to try until it is on; the player waits meanwhile. */
+            if (!net_switch_off) log_printf("NET: the WLAN switch is off\n");
+            net_switch_off = 1;
+            net_state = NET_LOST;
+            continue;
+        }
+        if (net_switch_off) {
+            log_printf("NET: the WLAN switch is on again\n");
+            net_switch_off = 0;
+            sceKernelDelayThread(500000);   /* the radio starts up */
+        }
+        const int ap = wifi_state();
+        const int fails = net_failures();
+        const int healthy = ap == PSP_NET_APCTL_STATE_GOT_IP && fails < NET_FAILS_BEFORE_RECONNECT;
+        if (net_state == NET_ASK) {
+            if (healthy) {
+                log_printf("NET: online again\n");
+                net_state = NET_OK;
+                continue;
+            }
+            if (!net_retry && sceKernelGetSystemTimeWide() - asked_at < NET_ASK_RETRY_US) continue;
+            log_printf("NET: trying again\n");
+        } else {
+            if (healthy) continue;
+            if (ap != PSP_NET_APCTL_STATE_GOT_IP)
+                log_printf("NET: Wi-Fi connection lost (state %d%s)\n", ap,
+                           wifi_switch_on() ? "" : ", WLAN switch off");
+            else
+                log_printf("NET: %d connections in a row failed with Wi-Fi up; joining again\n", fails);
+            net_state = NET_LOST;
+        }
+        net_retry = 0;
+        net_busy = 1;
+        int ret = -1;
+        for (int round = 0; round < 2 && ret != 0 && !player_quit && !net_abort; ++round)
+            ret = wifi_reconnect(&net_abort);
+        net_failures_reset();
+        if (ret == 0) {
+            log_printf("NET: reconnected\n");
+            net_state = NET_OK;
+        } else if (!net_abort) {
+            if (net_state != NET_ASK) log_printf("NET: could not reconnect (%d); asking\n", ret);
+            net_state = NET_ASK;
+            asked_at = sceKernelGetSystemTimeWide();
+        }
+        net_busy = 0;
+    }
+    return 0;
+}
+
+/* Behind the PSP's connection dialog: the app as it was. */
+static void draw_app_frame(void)
+{
+    sync_state();
+    draw_app_dimmed();
+}
+
+/* "Choose a network": the PSP's own dialog, as at start. */
+static void choose_network(void)
+{
+    /* The menu's closing animation does not run while the dialog is up. */
+    xmb.menu.open = 0;
+    xmb.menu_pos = 0.0f;
+    net_abort = 1;
+    if (net_busy) frame_message("One moment\xE2\x80\xA6", NULL);
+    for (int i = 0; i < 100 && net_busy; ++i) sceKernelDelayThread(50000);
+    log_printf("NET: opening the connection dialog\n");
+    const int ret = wifi_dialog(draw_app_frame, prefs[PREF_CONFIRM]);
+    skip_frame_timing = 1;
+    net_failures_reset();
+    if (ret == 0) {
+        net_state = NET_OK;
+    } else {
+        net_retry = 1;
+        ui_toast(&xmb, "Still offline: trying again\xE2\x80\xA6");
+    }
+    net_abort = 0;
+}
+
+/* Back online: the cover and the list thumbnails that failed meanwhile are
+ * fetched again. */
+static void retry_images(void)
+{
+    const int idx = current_index;
+    if (remote_on) {
+        shown_remote = 0;       /* asks for its cover again */
+    } else if (!xmb.now.cover && idx >= 0 && idx < queue_len && queue[idx].has_cover) {
+        cover_request = queue[idx];
+        ++cover_request_seq;
+    }
+    if (thumb_lock < 0) return;
+    sceKernelWaitSema(thumb_lock, 1, NULL);
+    for (int i = 0; i < THUMB_SLOTS; ++i)
+        if (thumbs[i].state == THUMB_FAILED && !thumbs[i].tex) thumbs[i].state = THUMB_FREE;
+    sceKernelSignalSema(thumb_lock, 1);
+    log_printf("NET: fetching the images that failed offline\n");
+}
+
+/* Toasts for the watch, and the card once it gave up. The card waits for
+ * the slide to open and for no other menu to be up; closing it with the
+ * back button means keep trying. */
+static int net_card_pending, net_card_open;
+
+static void handle_network(void)
+{
+    static int seen = NET_OK, switch_seen;
+    const int state = net_state;
+    if (net_switch_off != switch_seen) {
+        switch_seen = net_switch_off;
+        if (switch_seen) ui_toast(&xmb, "Wi-Fi is off: turn on the WLAN switch");
+    }
+    if (state != seen) {
+        if (state == NET_LOST && seen == NET_OK && !switch_seen)
+            ui_toast(&xmb, "Connection lost: reconnecting\xE2\x80\xA6");
+        else if (state == NET_OK) {
+            ui_toast(&xmb, "Back online");
+            retry_images();
+            connect_restart();
+        }
+        net_card_pending = state == NET_ASK;
+        seen = state;
+    }
+    const int ours = xmb.menu.open && menu_actions[0] == MENU_NET_DIALOG;
+    if (net_card_open && !ours) {
+        /* Closed without a choice (or another menu took its place). */
+        net_card_open = 0;
+        if (state == NET_ASK) net_retry = 1;
+    }
+    if (net_card_open && state != NET_ASK) {
+        xmb.menu.open = 0;
+        net_card_open = 0;
+    }
+    if (net_card_pending && state == NET_ASK && !xmb.pocket && !xmb.menu.open && !xmb.moving) {
+        static const char *const items[] = { "Choose a network", "Keep trying" };
+        menu_actions[0] = MENU_NET_DIALOG;
+        menu_actions[1] = MENU_NET_RETRY;
+        ui_menu_open(&xmb, items, 2);
+        snprintf(xmb.menu.title, sizeof xmb.menu.title, "No connection");
+        net_card_pending = 0;
+        net_card_open = 1;
+    }
+}
+
+/* ------------------------------------------------------------ sleep */
+
+/* The player keeps PS_LOADING for a whole track: it is still loading until
+ * the first audio, and in a track (playing or paused) after that. */
+static int track_loading(void)
+{
+    return request_index >= 0 || (play_state == PS_LOADING && control.position_ms == 0);
+}
+
+static int track_playing(void)
+{
+    return track_loading() || (play_state == PS_LOADING && !control.paused);
+}
+
+/* The device the PSP follows plays. Not once its song should have ended and
+ * nothing came after: that state is stale. */
+static int other_playing(void)
+{
+    return connect_online() && cluster.other_active && cluster.playing &&
+           (!cluster.track.duration_ms || connect_position(&cluster) < cluster.track.duration_ms);
+}
+
+void spotify_ui_set_sleep_hooks(int (*before)(void), int (*after)(void))
+{
+    sleep_before = before;
+    sleep_after = after;
+}
+
+static int power_callback(int count, int info, void *arg)
+{
+    (void)count;
+    (void)arg;
+    if (info & PSP_POWER_CB_POWER_SWITCH) {
+        power_info = info;
+        power_switch = 1;
+    }
+    if (info & PSP_POWER_CB_SUSPENDING) power_suspending = 1;
+    if (info & PSP_POWER_CB_RESUME_COMPLETE) power_resumed = 1;
+    return 0;
+}
+
+/* Runs the power callback; it only sets flags for the UI thread. */
+static int power_thread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    const SceUID cb = sceKernelCreateCallback("power", power_callback, NULL);
+    const int ret = cb >= 0 ? scePowerRegisterCallback(-1, cb) : cb;
+    log_printf("UI: power callback 0x%08X\n", (unsigned int)ret);
+    sceKernelSleepThreadCB();
+    return 0;
+}
+
+/* The power switch was moved: stop the music, sleep, and on waking pick the
+ * song up again paused where it was. Returns 1 when the app must stop (the
+ * power lock could not be taken again). */
+static int handle_power(void)
+{
+    if (!power_switch) return 0;
+    power_switch = 0;
+    if (!sleep_before || !sleep_after || me_dead) return 0;
+    if (sceKernelGetSystemTimeWide() < power_quiet_until) return 0;
+    const int idx = current_index;
+    const unsigned pos = control.position_ms;
+    log_printf("UI: %s: going to sleep (track %d at %u ms, %s; event 0x%08X, battery %d%%, "
+               "slide %s, HOLD %s)\n", power_info ? "power switch" : "sleep timer", idx, pos,
+               track_playing() ? "playing" : other_playing() ? "playing elsewhere" : "not playing",
+               (unsigned int)power_info, scePowerGetBatteryLifePercent(),
+               slide_closed ? "closed" : "open", xmb.locked ? "on" : "off");
+    power_info = 0;
+    frame_message("Going to sleep\xE2\x80\xA6", NULL);
+    /* A playing song is paused (the Media Engine is idle then) and stays
+     * paused on waking; one still loading is stopped and loaded again. */
+    const int reload = track_loading();
+    if (reload) {
+        request_index = -1;
+        control.stop = 1;
+        for (int w = 0; w < 300 && (play_state == PS_PLAYING || play_state == PS_LOADING); ++w)
+            sceKernelDelayThread(10000);
+    } else {
+        control.paused = 1;
+        sceKernelDelayThread(200000);    /* the decode in flight ends */
+    }
+    log_flush();
+    if (sleep_before() < 0) {
+        log_printf("UI: the power lock stays; no sleep\n");
+        ui_toast(&xmb, "Could not sleep now");
+        return 0;
+    }
+    power_suspending = 0;
+    power_resumed = 0;
+    scePowerRequestSuspend();
+    /* The PSP sleeps somewhere in here; this thread goes on once it wakes.
+     * If it never starts to sleep, carry on after 5 s. */
+    for (int w = 0; w < 100 && !power_suspending && !power_resumed; ++w)
+        sceKernelDelayThread(50000);
+    for (int w = 0; w < 200 && power_suspending && !power_resumed; ++w)
+        sceKernelDelayThread(50000);
+    log_printf("UI: awake (slept: %s)\n", power_suspending ? "yes" : "no");
+    frame_message("Waking up\xE2\x80\xA6", NULL);
+    if (sleep_after() < 0) {
+        log_printf("UI: the power lock could not be taken again\n");
+        me_dead = 1;
+        return 1;
+    }
+    power_switch = 0;
+    power_quiet_until = sceKernelGetSystemTimeWide() + 2000000;
+    skip_frame_timing = 1;
+    if (reload && idx >= 0 && idx < queue_len) {
+        start_at_ms = pos > 1000 ? (int)pos : 0;
+        start_paused = 1;
+        request_index = idx;
+    }
+    return 0;
+}
+
+/* Sleep when nothing plays: after the chosen minutes with nothing playing
+ * (stopped or paused), here or on the device the PSP follows, and no button pressed, the PSP goes to sleep the way
+ * the power switch does. The system's own Auto Sleep cannot be used: its
+ * idle timer is not available to the app (scePowerGetIdleTimer fails). */
+static const int auto_sleep_minutes[] = { 0, 5, 10, 15, 30 };
+
+static void handle_auto_sleep(SceUInt64 last_input)
+{
+    static SceInt64 quiet_since;    /* the last music, button or wake-up */
+    const SceInt64 now = sceKernelGetSystemTimeWide();
+    /* Only this timer and the power switch put the PSP to sleep, never the
+     * system's Auto Sleep: no button is pressed while music plays. The screen
+     * still goes off as set in the system. */
+    static SceInt64 ticked;
+    if (now - ticked > 1000000) {
+        ticked = now;
+        scePowerTick(PSP_POWER_TICK_SUSPEND);
+    }
+    if (!quiet_since || track_playing() || other_playing() || xmb.menu.open) quiet_since = now;
+    if ((SceInt64)last_input > quiet_since) quiet_since = (SceInt64)last_input;
+    if (power_resumed) {
+        power_resumed = 0;
+        quiet_since = now;
+    }
+    const int choice = prefs[PREF_AUTO_SLEEP];
+    const int minutes = choice > 0 && choice < (int)(sizeof auto_sleep_minutes / sizeof auto_sleep_minutes[0])
+                        ? auto_sleep_minutes[choice] : 0;
+    if (!minutes || !sleep_before || me_dead || now - quiet_since < (SceInt64)minutes * 60000000)
+        return;
+    log_printf("UI: %d min with nothing playing: going to sleep\n", minutes);
+    quiet_since = now;
+    power_quiet_until = 0;
+    power_info = 0;
+    power_switch = 1;               /* the power switch's way, next frame */
 }
 
 static void menu_choice(const ui_event *e)
@@ -2029,8 +3255,36 @@ static void menu_choice(const ui_event *e)
     case MENU_QUIT_LATER:
         ui_toast(&xmb, "The new version starts next time");
         break;
+    case MENU_CLOSE:
+        break;
+    case MENU_CONTROLS:
+        show_controls();
+        break;
+    case MENU_NET_DIALOG:
+        net_card_open = 0;
+        choose_network();
+        break;
+    case MENU_DEVICE_SELF:
+        remote_pick_self();
+        break;
+    case MENU_DEVICE:
+        remote_pick(&menu_devices[e->value]);
+        break;
+    case MENU_NET_RETRY:
+        net_card_open = 0;
+        net_retry = 1;
+        ui_toast(&xmb, "Trying again\xE2\x80\xA6");
+        break;
     case MENU_ADD:
-        if (current_index < 0) {
+        if (remote_on && connect_online()) {
+            /* To the queue of the device that plays. */
+            connect_next song;
+            memset(&song, 0, sizeof song);
+            song.track = menu_track;
+            ui_toast(&xmb, !remote_settled ? "Still connecting\xE2\x80\xA6"
+                           : connect_send_song(CONNECT_TX_ADD, remote_device.id, "", &song)
+                               ? "Added to queue" : "Not connected: try again");
+        } else if (current_index < 0) {
             /* Nothing playing yet: just play it. */
             play_from(&menu_track, 1, 0, -3000 - (int)queue_version, "Queue", "");
             ui_toast(&xmb, "Playing");
@@ -2051,10 +3305,12 @@ static void menu_choice(const ui_event *e)
         ++like_req_seq;
         break;
     case MENU_PLAY_NOW:
-        if (menu_queue_row < xmb.lists[UI_CAT_QUEUE][0].count)
+        if (menu_is_next) skip_there(&menu_next);
+        else if (!queue_is_remote && menu_queue_row < xmb.lists[UI_CAT_QUEUE][0].count)
             start_track(queue_view[menu_queue_row]);
         break;
     case MENU_REMOVE:
+        if (queue_is_remote) break;     /* the music moved meanwhile */
         queue_remove(menu_queue_row);
         ui_toast(&xmb, "Removed from queue");
         break;
@@ -2201,6 +3457,7 @@ static void pref_changed(pref_id id)
     case PREF_ANIMATIONS:
     case PREF_HINTS:
     case PREF_NOW_LAYOUT:
+    case PREF_COMPACT_CLOCK:
         apply_style();
         break;
     case PREF_PLAYLIST_SORT:
@@ -2268,14 +3525,27 @@ static void settings_adjust(const ui_event *e)
 /* Returns 1 when the user asked to quit. */
 static int handle(const ui_event *e)
 {
+    if (remote_event(e)) return 0;
     switch (e->type) {
-    case UI_EV_QUIT:
-        return 1;
+    case UI_EV_DEVICES:
+        open_devices();
+        break;
+    case UI_EV_QUIT: {
+        /* START asks first, so a stray press does not stop the music; the
+         * safe choice is the default. Settings → Quit still quits at once. */
+        static const char *const items[] = { "Keep listening", "Controls", "Quit PSPotify ME" };
+        menu_actions[0] = MENU_CLOSE;
+        menu_actions[1] = MENU_CONTROLS;
+        menu_actions[2] = MENU_QUIT;
+        ui_menu_open(&xmb, items, 3);
+        break;
+    }
     case UI_EV_OPEN:
         if (e->category == UI_CAT_LIKED && liked_shown > 0) {
             static char uri[sizeof ctx.cfg.username + 32];
             snprintf(uri, sizeof uri, "spotify:user:%s:collection", ctx.cfg.username);
-            play_from(liked, liked_shown, e->index, -1, "Liked Songs", uri);
+            if (e->index >= 0 && e->index < liked_shown && !play_there(&liked[e->index], uri))
+                play_from(liked, liked_shown, e->index, -1, "Liked Songs", uri);
         } else if (e->category == UI_CAT_PLAYLISTS && e->level == 0) {
             if (e->index < 0 || e->index >= playlist_count) break;
             int p = playlist_view[e->index];
@@ -2293,8 +3563,10 @@ static int handle(const ui_event *e)
             {
                 char uri[48];
                 snprintf(uri, sizeof uri, "spotify:playlist:%s", playlists[open_done_playlist].id);
-                play_from(opened, open_done_count, e->index, open_done_playlist,
-                          playlists[open_done_playlist].name, uri);
+                if (e->index >= 0 && e->index < open_done_count &&
+                    !play_there(&opened[e->index], uri))
+                    play_from(opened, open_done_count, e->index, open_done_playlist,
+                              playlists[open_done_playlist].name, uri);
             }
         } else if (e->category == UI_CAT_RECENT && e->level == 0) {
             ui_list *l = &xmb.lists[UI_CAT_RECENT][1];
@@ -2306,16 +3578,18 @@ static int handle(const ui_event *e)
             ctx_req_index = e->index;
             ++ctx_req_seq;
         } else if (e->category == UI_CAT_RECENT) {
-            if (ctx_req_seq == ctx_done_seq && ctx_shown_seq == ctx_done_seq)
+            if (ctx_req_seq == ctx_done_seq && ctx_shown_seq == ctx_done_seq &&
+                e->index >= 0 && e->index < ctx_done_count &&
+                !play_there(&ctx_tracks[e->index], recent[ctx_req_index].uri))
                 play_from(ctx_tracks, ctx_done_count, e->index, -2000 - (int)ctx_done_seq,
                           recent_rows[ctx_req_index].title, recent[ctx_req_index].uri);
         } else if (e->category == UI_CAT_QUEUE) {
-            if (e->index >= 0 && e->index < xmb.lists[UI_CAT_QUEUE][0].count)
-                start_track(queue_view[e->index]);
+            if (e->index < 0 || e->index >= xmb.lists[UI_CAT_QUEUE][0].count) break;
+            if (queue_is_remote) skip_there(&remote_next[e->index]);
+            else start_track(queue_view[e->index]);
         } else if (e->category == UI_CAT_SEARCH) {
             if (search_done_seq == search_req_seq && search_shown_seq == search_done_seq)
-                play_from(found, search_done_count, e->index, -10 - (int)search_done_seq,
-                          "Search", "");
+                play_search(e->index);
         } else if (e->category == UI_CAT_SETTINGS && e->level == 0) {
             if (e->index < 0 || e->index >= group_count) break;
             if (group_view[e->index] == GROUP_QUIT) return 1;
@@ -2369,7 +3643,7 @@ static int handle(const ui_event *e)
         if (quit_requested) return 1;
         break;
     case UI_EV_MOVE:
-        if (e->category == UI_CAT_QUEUE) queue_move(e->index, e->value);
+        if (e->category == UI_CAT_QUEUE && !queue_is_remote) queue_move(e->index, e->value);
         if (e->category == UI_CAT_SETTINGS && open_group == PREF_GROUP_CATEGORIES) {
             const int at = e->index, to = e->index + e->value;
             if (at >= 0 && to >= 0 && at < UI_CATS && to < UI_CATS) {
@@ -2424,16 +3698,133 @@ static void handle_remote(void)
     const u32 pressed = key & ~held;
     held = key;
     if (key & PSP_HPRM_HOLD) return;
+    if (remote_on) {
+        if (!remote_settled) return;
+        if (pressed & PSP_HPRM_PLAYPAUSE) remote_toggle();
+        if (pressed & PSP_HPRM_FORWARD) connect_send(CONNECT_TX_NEXT, remote_device.id, 0);
+        if (pressed & PSP_HPRM_BACK) remote_prev();
+        return;
+    }
     if ((pressed & PSP_HPRM_PLAYPAUSE) && current_index >= 0) control.paused = !control.paused;
     if (pressed & PSP_HPRM_FORWARD) start_track(next_index(current_index, 0));
     if (pressed & PSP_HPRM_BACK)
         start_track(control.position_ms > 3000 ? current_index : prev_index(current_index));
 }
 
+/* ♪ and VOL+/VOL- are kernel-only buttons: user mode always reads them as
+ * up. This runs in kernel mode through the bridge the Media Engine set-up
+ * loaded, and touches nothing but its argument.
+ *
+ * The bridge is entered by a syscall, so k1 still says "user caller": with
+ * it, sceCtrl refuses a buffer on the kernel stack (and would hide those
+ * buttons anyway). k1 = 0 for the call, as kernel plugins do. */
+struct system_peek {
+    int ret;
+    unsigned int buttons;
+};
+
+static int peek_system_buttons(void *arg)
+{
+    struct system_peek *peek = arg;
+    SceCtrlData pad = {0};
+    unsigned int k1;
+    __asm__ volatile("move %0, $k1\n\tmove $k1, $zero" : "=r"(k1) : : "memory");
+    peek->ret = sceCtrlPeekBufferPositive(&pad, 1);
+    __asm__ volatile("move $k1, %0" : : "r"(k1) : "memory");
+    peek->buttons = pad.Buttons;
+    return 0;
+}
+
+/* PSP Go: the controller reports this bit while the slide is open (it is not
+ * in the SDK; found on a PSP Go). Other models never set it, so it only
+ * counts once it has been seen. */
+#define SYSTEM_SLIDE_OPEN 0x20000000u
+
+/* Closing the slide shows Now Playing alone; opening it goes back to where
+ * the user was. With Settings → Controls → HOLD, the HOLD switch does the
+ * same on any model. */
+static void handle_slide(unsigned int buttons)
+{
+    static int seen, back_to = -1;
+    if (buttons & SYSTEM_SLIDE_OPEN) seen = 1;
+    const int closed = seen && !(buttons & SYSTEM_SLIDE_OPEN);
+    slide_closed = closed;
+    const int hold = prefs[PREF_HOLD_COMPACT] && (buttons & PSP_CTRL_HOLD);
+    const int compact = closed || hold;
+    if (compact == xmb.pocket) return;
+    if (compact) {
+        back_to = xmb.cat;
+        xmb.menu.open = 0;
+        xmb.moving = 0;
+        xmb.cat = UI_CAT_NOW;
+    } else if (back_to >= 0) {
+        xmb.cat = back_to;
+        back_to = -1;
+    }
+    xmb.pocket = compact;
+    log_printf("UI: compact screen %s (slide %s, HOLD %s)\n", compact ? "on" : "off",
+               closed ? "closed" : "open", (buttons & PSP_CTRL_HOLD) ? "on" : "off");
+}
+
+/* ♪: the next equalizer preset, as on the PSP's own music player. VOL+/VOL-
+ * are left to the firmware, which changes the PSP's volume as in the XMB;
+ * the app's own volume is ↑/↓ on Now Playing and Spotify Connect. */
+static void handle_system_buttons(void)
+{
+    static unsigned held;
+    static int failed;
+    struct system_peek peek = { -1, 0 };
+    int ret = meSafeTaskCall(peek_system_buttons, &peek);
+    if (ret >= 0) ret = peek.ret;
+    if (ret < 0) {
+        if (!failed) log_printf("UI: system buttons unreadable (0x%08X)\n", (unsigned int)ret);
+        failed = 1;
+        held = 0;
+        return;
+    }
+    unsigned buttons = peek.buttons;
+    handle_slide(buttons);
+    /* HOLD: the system hides every button from the app; a lock says why. */
+    const int locked = (buttons & PSP_CTRL_HOLD) != 0;
+    if (locked != xmb.locked) log_printf("UI: HOLD %s\n", locked ? "on" : "off");
+    xmb.locked = locked;
+    buttons &= PSP_CTRL_NOTE;
+    /* A button already down on the first good read is not a press. */
+    static int primed;
+    const unsigned pressed = primed ? buttons & ~held : 0;
+    const unsigned released = held & ~buttons;
+    primed = 1;
+    held = buttons;
+
+    /* Holding the sound button mutes the PSP (the system does that): only
+     * a short press, on release, changes the equalizer. */
+    static SceUInt64 note_down;
+    const SceUInt64 now = sceKernelGetSystemTimeWide();
+    if (pressed & PSP_CTRL_NOTE) note_down = now;
+    const int short_press = (released & PSP_CTRL_NOTE) && note_down && now - note_down < 500000;
+    if (released & PSP_CTRL_NOTE) note_down = 0;
+    if (short_press) {
+        prefs[PREF_EQUALIZER] = (prefs[PREF_EQUALIZER] + 1) % (PLAYER_EQ_PRESETS + 1);
+        apply_equalizer();
+        save_settings();
+        fill_settings();
+        const int eq = prefs[PREF_EQUALIZER];
+        char note[48];
+        snprintf(note, sizeof note, "Equalizer: %s",
+                 eq < PLAYER_EQ_PRESETS ? player_eq_names[eq] : "Custom");
+        ui_toast(&xmb, note);
+        log_printf("UI: note button: %s\n", note);
+    }
+}
+
 static unsigned read_buttons(void)
 {
     SceCtrlData pad;
     sceCtrlPeekBufferPositive(&pad, 1);
+    /* PSP Go in a pocket: the shoulders are the only buttons the closed
+     * slide leaves out, and the easiest to press by accident. */
+    if (slide_closed && prefs[PREF_SLIDE_LR])
+        pad.Buttons &= ~(unsigned)(PSP_CTRL_LTRIGGER | PSP_CTRL_RTRIGGER);
     unsigned b = 0;
     if (pad.Buttons & PSP_CTRL_UP) b |= UI_BTN_UP;
     if (pad.Buttons & PSP_CTRL_DOWN) b |= UI_BTN_DOWN;
@@ -2536,6 +3927,9 @@ static int setup_ui(void)
         log_printf("UI: font load failed\n");
         return -1;
     }
+    /* Without it, filled themes fall back to the outline icons. */
+    if (font_load(FONT_ICONS_FILLED, ui_font_icons_filled, ui_font_icons_filled_len) < 0)
+        log_printf("UI: filled icons not loaded\n");
     log_printf("UI: setup: interface\n");
     if (ui_init(&xmb) < 0) {
         log_printf("UI: init failed\n");
@@ -2553,8 +3947,10 @@ static int setup_ui(void)
     for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; ++i)
         font_draw(sizes[i].face, sizes[i].size, 0, 0, 0, "a");
     static const int icon_sizes[] = { 12, 16, 24, 36 };
-    for (size_t i = 0; i < sizeof icon_sizes / sizeof icon_sizes[0]; ++i)
+    for (size_t i = 0; i < sizeof icon_sizes / sizeof icon_sizes[0]; ++i) {
         font_icon(ICON_SEARCH, icon_sizes[i], 0, 0, 0);
+        font_icon_solid(ICON_SEARCH, icon_sizes[i], 0, 0, 0);
+    }
     render_gu_end();
     log_printf("UI: setup: settings\n");
     xmb.lists[UI_CAT_LIKED][0].loading = 1;
@@ -2581,8 +3977,14 @@ int spotify_ui_run(volatile int *exit_requested)
     /* Full speed for the whole session: at 222 MHz each TLS handshake took
      * 0.6-1.3 s on hardware (about 0.25 s at 333 MHz). */
     scePowerSetClockFrequency(333, 333, 166);
+    exit_flag = exit_requested;
     if (setup_ui() < 0) return 0;
     memory_log("ui-ready");
+    if (connect_network() < 0) {
+        render_gu_term();
+        return 0;
+    }
+    http_init();
 
     spotify_ui_hooks hooks = { on_status, on_pair_code };
     int ret = spotify_ctx_start(&ctx, &hooks);
@@ -2598,7 +4000,6 @@ int spotify_ui_run(volatile int *exit_requested)
         render_gu_term();
         return 0;
     }
-    set_volume(80);
     apply_cpu();
     log_set_buffered(1);
     load_playlists();
@@ -2622,6 +4023,10 @@ int spotify_ui_run(volatile int *exit_requested)
     if (cover_thid >= 0) sceKernelStartThread(cover_thid, 0, NULL);
     if (loader_thid >= 0) sceKernelStartThread(loader_thid, 0, NULL);
     if (thumb_thid >= 0) sceKernelStartThread(thumb_thid, 0, NULL);
+    SceUID power_thid = sceKernelCreateThread("power", power_thread, 0x18, 0x1000, 0, NULL);
+    if (power_thid >= 0) sceKernelStartThread(power_thid, 0, NULL);
+    SceUID net_thid = sceKernelCreateThread("netwatch", net_thread, 0x30, 0x8000, 0, NULL);
+    if (net_thid >= 0) sceKernelStartThread(net_thid, 0, NULL);
     if (thid >= 0) sceKernelStartThread(thid, 0, NULL);
 
     SceUInt64 last = sceKernelGetSystemTimeWide(), stats_start = last, last_input = last;
@@ -2652,10 +4057,12 @@ int spotify_ui_run(volatile int *exit_requested)
         if (buttons) last_input = now;
         ui_update(&xmb, buttons, dt);
         handle_remote();
+        handle_system_buttons();
         if (sleep_deadline && now >= sleep_deadline) {
             sleep_deadline = 0;
             prefs[PREF_SLEEP] = 0;
             control.paused = 1;
+            if (remote_on && cluster.playing) connect_send(CONNECT_TX_PAUSE, remote_device.id, 0);
             if (prefs[PREF_SLEEP_ACTION] == SLEEP_POWER_OFF) {
                 /* Like holding the power switch: the console shuts down. */
                 log_printf("UI: sleep timer: turning the PSP off\n");
@@ -2672,6 +4079,10 @@ int spotify_ui_run(volatile int *exit_requested)
             last = sceKernelGetSystemTimeWide();
         }
         handle_connect();
+        follow_cluster();
+        handle_network();
+        if (handle_power()) quit = 1;
+        handle_auto_sleep(last_input);
         sync_state();
         report_connect();
         log_tick();
@@ -2694,10 +4105,12 @@ int spotify_ui_run(volatile int *exit_requested)
     }
 
     log_printf("UI: exit requested\n");
+    if (local_volume != saved_volume) save_settings();
     frame_message("Stopping\xE2\x80\xA6", NULL);
     player_quit = 1;
-    SceUID helpers[3] = { cover_thid, loader_thid, thumb_thid };
-    for (int i = 0; i < 3; ++i) {
+    net_abort = 1;
+    SceUID helpers[4] = { cover_thid, loader_thid, thumb_thid, net_thid };
+    for (int i = 0; i < 4; ++i) {
         if (helpers[i] < 0) continue;
         SceUInt timeout = 20u * 1000u * 1000u;
         if (sceKernelWaitThreadEnd(helpers[i], &timeout) < 0) sceKernelTerminateThread(helpers[i]);

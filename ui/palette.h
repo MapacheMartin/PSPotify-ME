@@ -25,5 +25,8 @@ void palette_backdrop(const uint32_t *argb, int size, uint32_t *out);
 /* Cuts a size x size cover to a shape through its alpha, anti-aliased. */
 enum { COVER_SQUARE, COVER_ROUNDED, COVER_CIRCLE };
 void cover_shape(uint32_t *argb, int size, int shape);
+/* Rounds the corners of a size x size picture through its alpha, with a
+ * radius of r pixels (size / 2 makes a circle), anti-aliased. */
+void cover_round(uint32_t *argb, int size, float r);
 
 #endif

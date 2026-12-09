@@ -10,7 +10,7 @@ Windows needs Visual Studio with "Desktop development with C++". Linux needs a C
 python scripts/build_preview.py
 ```
 
-The script downloads pinned copies of SDL2 (Windows only), the M PLUS Rounded 1c fonts and the Lucide icon font into `.deps/`. The program ends up in `build-preview/`.
+The script downloads pinned copies of SDL2 (Windows only), the M PLUS Rounded 1c fonts and the Lucide and Phosphor (filled) icon fonts into `.deps/`. The program ends up in `build-preview/`.
 
 ## Run
 

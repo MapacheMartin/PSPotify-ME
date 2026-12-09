@@ -204,7 +204,12 @@ void cover_shape(uint32_t *argb, int size, int shape)
 {
     if (shape == COVER_SQUARE) return;
     /* Corner radius in pixels: about 7% of the side, or half for a circle. */
-    const float r = shape == COVER_CIRCLE ? size / 2.0f : size * 0.07f;
+    cover_round(argb, size, shape == COVER_CIRCLE ? size / 2.0f : size * 0.07f);
+}
+
+void cover_round(uint32_t *argb, int size, float r)
+{
+    if (r <= 0.0f) return;
     for (int y = 0; y < size; ++y)
         for (int x = 0; x < size; ++x) {
             /* Coverage from 4x4 samples, only near the corners. */

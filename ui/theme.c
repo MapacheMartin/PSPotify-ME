@@ -118,6 +118,12 @@ int theme_parse(ui_theme *t, const char *text, size_t len)
                 copy_value(t->wallpaper, sizeof t->wallpaper, value, value_len);
             continue;
         }
+        if (key_is(key, key_len, "style")) {
+            if (value_len == 4 && !strncmp(value, "flat", 4)) t->flat = 1;
+            else if (value_len == 7 && !strncmp(value, "classic", 7)) t->flat = 0;
+            else ++ignored;
+            continue;
+        }
         if (key_is(key, key_len, "wallpaper_dim")) {
             char number[8];
             copy_value(number, sizeof number, value, value_len);

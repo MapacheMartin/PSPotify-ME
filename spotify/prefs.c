@@ -37,6 +37,9 @@ static const char *const repeat_names[] = { "Off", "All", "One" };
 /* The order of ui.c's sleep_minutes[]. */
 static const char *const sleep_names[] = { "Off", "15 min", "30 min", "45 min", "60 min",
                                            "90 min" };
+/* The order of ui.c's auto_sleep_minutes[]. */
+static const char *const auto_sleep_names[] = { "Off", "5 min", "10 min", "15 min", "30 min" };
+static const char *const auto_sleep_tokens[] = { "off", "5", "10", "15", "30" };
 static const char *const sleep_action_names[] = { "Pause", "Turn off the PSP" };
 static const char *const sleep_action_tokens[] = { "pause", "power_off" };
 static const char *const cpu_names[] = { "333 MHz (fastest)", "266 MHz", "222 MHz (saves battery)" };
@@ -94,6 +97,10 @@ static pref_def defs[PREF_COUNT] = {
     [PREF_BATTERY] = CHOICE("battery_saver", "Battery saver", PREF_GROUP_PLAYBACK, off_on,
                             on_off_tokens, 0),
     [PREF_CPU] = CHOICE("cpu_speed", "CPU speed", PREF_GROUP_PLAYBACK, cpu_names, cpu_tokens, 0),
+    [PREF_AUTO_SLEEP] = CHOICE("auto_sleep", "Sleep when nothing plays", PREF_GROUP_PLAYBACK,
+                               auto_sleep_names, auto_sleep_tokens, 0),
+    [PREF_AUTOPLAY] = CHOICE("autoplay", "Autoplay similar songs", PREF_GROUP_PLAYBACK, off_on,
+                             on_off_tokens, 1),
     [PREF_CONNECT] = CHOICE("connect", "Spotify Connect", PREF_HIDDEN, off_on, on_off_tokens, 0),
     [PREF_CONFIRM] = CHOICE("confirm_button", "Confirm button", PREF_GROUP_CONTROLS,
                             confirm_names, confirm_tokens, 0),
@@ -102,6 +109,13 @@ static pref_def defs[PREF_COUNT] = {
                                 step_tokens, 1),
     [PREF_REMOTE] = CHOICE("headphone_remote", "Headphone remote", PREF_GROUP_CONTROLS, off_on,
                            on_off_tokens, 1),
+    [PREF_COMPACT_CLOCK] = CHOICE("compact_clock", "Clock on compact Now Playing",
+                                  PREF_GROUP_APPEARANCE, off_on, on_off_tokens, 0),
+    [PREF_HOLD_COMPACT] = CHOICE("hold_compact", "HOLD: compact Now Playing", PREF_GROUP_CONTROLS,
+                                 off_on, on_off_tokens, 0),
+    /* Shown on the PSP Go only (its slide covers every button but these). */
+    [PREF_SLIDE_LR] = CHOICE("slide_closed_lr_off", "Closed slide: turn off L and R", PREF_HIDDEN,
+                             off_on, on_off_tokens, 0),
     [PREF_CHECK_UPDATES] = CHOICE("check_updates", "Check for updates at start", PREF_HIDDEN,
                                   off_on, on_off_tokens, 1),
     [PREF_SHUFFLE] = CHOICE("shuffle", "Shuffle", PREF_HIDDEN, off_on, NULL, 0),
@@ -109,7 +123,8 @@ static pref_def defs[PREF_COUNT] = {
 };
 
 /* Where a hidden-by-default pref goes when shown. */
-static const int shown_group[PREF_COUNT] = { [PREF_CONNECT] = PREF_GROUP_PLAYBACK };
+static const int shown_group[PREF_COUNT] = { [PREF_CONNECT] = PREF_GROUP_PLAYBACK,
+                                             [PREF_SLIDE_LR] = PREF_GROUP_CONTROLS };
 
 const pref_def *pref_info(pref_id id)
 {

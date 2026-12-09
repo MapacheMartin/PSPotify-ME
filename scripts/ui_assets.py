@@ -1,7 +1,7 @@
 """Pinned fonts for the UI, shared by the PSP build and the PC preview.
 
-fetch() downloads M PLUS Rounded 1c (three weights), the Lucide icon font
-and the fonts' license into .deps/fonts. psp_fonts() then cuts them down to
+fetch() downloads M PLUS Rounded 1c (three weights), the Lucide icon font,
+Phosphor's filled icon font and the fonts' licenses into .deps/fonts. psp_fonts() then cuts them down to
 the characters the UI bakes (see ui/font.c and ui/icons.h) and writes them
 as C arrays the EBOOT links in: about 3.4 MB per weight becomes ~100 KB.
 """
@@ -31,6 +31,9 @@ DOWNLOADS = {
 }
 LUCIDE = ("https://registry.npmjs.org/lucide-static/-/lucide-static-1.48.0.tgz",
           "3c2ecda3d25f6a9692d83f8036d9a526f7da584a51af74cd16eda4498c5c33d8")
+# The same icons filled, for flat themes (style = flat).
+PHOSPHOR = ("https://registry.npmjs.org/@phosphor-icons/web/-/web-2.1.2.tgz",
+            "40e3096099ca818c047979cece6a3764944d5200c67b64092f7bcd8bcd1d2b08")
 
 # Must match the slots in ui/font.c.
 TEXT_CODEPOINTS = (list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) +
@@ -39,7 +42,8 @@ TEXT_CODEPOINTS = (list(range(0x20, 0x7F)) + list(range(0xA0, 0x180)) +
 FACES = [("ui_font_regular", "MPLUSRounded1c-Regular.ttf"),
          ("ui_font_bold", "MPLUSRounded1c-Bold.ttf"),
          ("ui_font_xbold", "MPLUSRounded1c-ExtraBold.ttf"),
-         ("ui_font_icons", "lucide.ttf")]
+         ("ui_font_icons", "lucide.ttf"),
+         ("ui_font_icons_filled", "phosphor-fill.ttf")]
 
 
 def download(url, sha256):
@@ -64,11 +68,20 @@ def fetch():
         with tarfile.open(fileobj=io.BytesIO(download(*LUCIDE)), mode="r:gz") as tar:
             icons.write_bytes(tar.extractfile("package/font/lucide.ttf").read())
             (FONTS / "lucide-LICENSE").write_bytes(tar.extractfile("package/LICENSE").read())
+    filled = FONTS / "phosphor-fill.ttf"
+    if not filled.exists():
+        print("fetching phosphor filled icons")
+        with tarfile.open(fileobj=io.BytesIO(download(*PHOSPHOR)), mode="r:gz") as tar:
+            filled.write_bytes(tar.extractfile("package/src/fill/Phosphor-Fill.ttf").read())
+            (FONTS / "phosphor-LICENSE").write_bytes(tar.extractfile("package/LICENSE").read())
 
 
-def icon_codepoints():
+def icon_codepoints(filled=False):
+    """ICON_* (Lucide) or FILLED_* (Phosphor Fill) codepoints of ui/icons.h."""
     header = (ROOT / "ui" / "icons.h").read_text(encoding="utf-8")
-    return [int(cp, 16) for cp in re.findall(r"#define ICON_\w+\s+0x([0-9a-fA-F]+)u", header)]
+    prefix = "FILLED" if filled else "ICON"
+    return [int(cp, 16) for cp in
+            re.findall(r"#define " + prefix + r"_\w+\s+0x([0-9a-fA-F]+)u", header)]
 
 
 def subset_face(symbol, name):
@@ -82,8 +95,13 @@ def subset_face(symbol, name):
     options.notdef_outline = True
     font = subset.load_font(str(FONTS / name), options)
     subsetter = subset.Subsetter(options)
-    subsetter.populate(unicodes=icon_codepoints() if symbol == "ui_font_icons"
-                       else TEXT_CODEPOINTS)
+    if symbol == "ui_font_icons":
+        unicodes = icon_codepoints()
+    elif symbol == "ui_font_icons_filled":
+        unicodes = icon_codepoints(filled=True)
+    else:
+        unicodes = TEXT_CODEPOINTS
+    subsetter.populate(unicodes=unicodes)
     subsetter.subset(font)
     buffer = io.BytesIO()
     subset.save_font(font, buffer, options)

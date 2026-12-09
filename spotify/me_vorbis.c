@@ -32,11 +32,27 @@ static void decode_job(void *param)
     meCoreDcacheInvalidateRange(job, sizeof *job);
     shared_sync();
     if (job->magic != TASK_MAGIC || job->version != TASK_VERSION ||
-        job->state != ME_VORBIS_READY || job->sequence == 0 || job->data_len <= 0) {
+        job->state != ME_VORBIS_READY || job->sequence == 0 ||
+        (!job->release && job->data_len <= 0)) {
         job->state = ME_VORBIS_ERROR;
         return;
     }
     job->state = ME_VORBIS_RUNNING;
+
+    if (job->release) {
+        /* The decoder memory is far larger than the ME D-cache, so the last
+         * decodes leave dirty lines of it behind. The SC is about to rewrite
+         * that memory for the next track; any of those lines evicted after
+         * that (by this task's own stack writes, for one) would overwrite the
+         * new setup with this track's state. Lines evicted during this job
+         * are harmless: nothing reads that RAM until the SC rewrites it. */
+        meCoreDcacheInvalidateRange(job->decoder_memory, job->decoder_memory_size);
+        job->used = job->frames = job->channels = 0;
+        job->completed_sequence = job->sequence;
+        shared_sync();
+        job->state = ME_VORBIS_DONE;
+        return;
+    }
 
     if (job->first)
         meCoreDcacheInvalidateRange(job->decoder_memory, job->decoder_memory_size);

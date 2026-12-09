@@ -471,6 +471,9 @@ static void play_at(ui_state *ui, int pos)
     snprintf(n->title, sizeof n->title, "%s", t->title);
     snprintf(n->artist, sizeof n->artist, "%s", t->artist);
     snprintf(n->album, sizeof n->album, "%s", t->album);
+    snprintf(n->from, sizeof n->from, "From Liked Songs");
+    n->remote = 1;
+    snprintf(n->device, sizeof n->device, "Playing on PSP Go");
     snprintf(n->next, sizeof n->next, "%s", pos + 1 < queue_len ? TRACKS[queue[pos + 1]].title : "");
     n->dur_ms = t->preview ? PREVIEW_MS : t->ms;
     n->pos_ms = 0;
@@ -835,6 +838,8 @@ int main(int argc, char **argv)
         load_font(FONT_XBOLD, "MPLUSRounded1c-ExtraBold.ttf") < 0 ||
         load_font(FONT_ICONS, "lucide.ttf") < 0)
         return 1;
+    /* Optional: without it, filled themes draw the outline icons. */
+    load_font(FONT_ICONS_FILLED, "phosphor-fill.ttf");
 
     static ui_state ui;
     SDL_SetRenderTarget(ren, screen);

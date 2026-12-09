@@ -9,7 +9,11 @@
  * writeback; the ME invalidates its view of the job and of the input window,
  * decodes, converts to interleaved stereo s16 in `pcm`, writes both back and
  * publishes DONE. After setup (done on the SC) the decoder memory belongs to
- * the ME only: `first` makes the ME drop stale cache lines for it once. */
+ * the ME only: `first` makes the ME drop stale cache lines for it once.
+ *
+ * A `release` job ends a track: it decodes nothing and drops every ME cache
+ * line of the decoder memory, dirty ones included, so that none of them can
+ * be evicted later on top of the next track's setup. */
 
 #define ME_VORBIS_MAX_FRAMES 4096u
 #define ME_EQ_BANDS 5
@@ -32,6 +36,8 @@ typedef struct __attribute__((aligned(64))) MeVorbisJob {
     volatile int32_t used, frames, channels;
     /* Reset the decoder before this window: the input jumped (a seek). */
     uint32_t flush;
+    /* End of track: give the decoder memory back to the SC (no decode). */
+    uint32_t release;
     /* Equalizer, applied on the ME while converting to s16. The SC writes
      * the coefficients (b0 b1 b2 a1 a2, normalised) between jobs; the filter
      * memory belongs to the ME and survives from job to job. */

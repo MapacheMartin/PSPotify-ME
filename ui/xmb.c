@@ -256,7 +256,8 @@ void ui_update(ui_state *ui, unsigned buttons, float dt)
         ui->menu.level = lvl;
         ui->menu.index = *sel;
     }
-    if ((pressed & UI_BTN_SELECT) && list->movable && list->count > 0) ui->moving = 1;
+    if ((pressed & UI_BTN_SELECT) && cat == UI_CAT_NOW) emit(ui, UI_EV_DEVICES, 0);
+    else if ((pressed & UI_BTN_SELECT) && list->movable && list->count > 0) ui->moving = 1;
     if (pressed & UI_BTN_START) emit(ui, UI_EV_QUIT, 0);
 
     /* L/R: a tap changes track and holding seeks, or only one of the two. */
@@ -287,7 +288,7 @@ void ui_update(ui_state *ui, unsigned buttons, float dt)
         /* ←/→ change the value instead of the category; ○ leaves first. */
         if (act & UI_BTN_LEFT) emit(ui, UI_EV_ADJUST, -1);
         if (act & UI_BTN_RIGHT) emit(ui, UI_EV_ADJUST, 1);
-    } else {
+    } else if (!ui->pocket) {
         const int slot = cat_slot(ui, ui->cat);
         if ((act & UI_BTN_LEFT) && slot > 0) ui->cat = ui->cat_order[slot - 1];
         if ((act & UI_BTN_RIGHT) && slot + 1 < ui->cat_count) ui->cat = ui->cat_order[slot + 1];
@@ -299,11 +300,14 @@ static void animate(ui_state *ui, float dt)
 {
     ui->cat_pos = approach(ui->cat_pos, (float)cat_slot(ui, ui->cat), anim_rate(ui, 14.0f), dt);
     ui->menu_pos = approach(ui->menu_pos, ui->menu.open ? 1.0f : 0.0f, anim_rate(ui, 18.0f), dt);
+    ui->spin = fmodf(ui->spin + dt, 60.0f);
+    ui->pocket_pos = approach(ui->pocket_pos, ui->pocket ? 1.0f : 0.0f, anim_rate(ui, 8.0f), dt);
     if (ui->toast_left > 0) ui->toast_left -= dt;
     const float fade = 1.0f - expf(-anim_rate(ui, 6.0f) * dt);
     ui_theme *th = &ui->theme;
     const ui_theme *to = &ui->theme_target;
     memcpy(th->name, to->name, sizeof th->name);
+    th->flat = to->flat;
     th->bg = ease_color(th->bg, to->bg, fade);
     th->surface = ease_color(th->surface, to->surface, fade);
     th->text = ease_color(th->text, to->text, fade);
@@ -360,9 +364,12 @@ static void hint(float *x, unsigned icon, const char *label, uint32_t color)
     *x += font_draw(FONT_REGULAR, 10, *x, 3, color, label) + 10;
 }
 
-static void draw_top(const ui_state *ui)
+static void draw_top(const ui_state *ui, float alpha)
 {
-    const ui_theme *t = &ui->theme;
+    ui_theme faded = ui->theme;
+    faded.dim = color_fade(faded.dim, alpha);
+    faded.text = color_fade(faded.text, alpha);
+    const ui_theme *t = &faded;
     float x = 14;
     int cat = ui->cat;
     const int lvl = ui->level[cat];
@@ -389,7 +396,8 @@ static void draw_top(const ui_state *ui)
     case UI_CAT_QUEUE:
         hint(&x, ok, "Play", t->dim);
         hint(&x, ICON_TRIANGLE, "Options", t->dim);
-        x += font_draw(FONT_REGULAR, 10, x, 3, t->dim, "SELECT Move") + 10;
+        if (ui->lists[cat][lvl].movable)
+            x += font_draw(FONT_REGULAR, 10, x, 3, t->dim, "SELECT Move") + 10;
         break;
     case UI_CAT_SEARCH:
         hint(&x, ok, "Play", t->dim);
@@ -401,6 +409,7 @@ static void draw_top(const ui_state *ui)
         hint(&x, ok, "Repeat", t->dim);
         hint(&x, ICON_TRIANGLE, "Shuffle", t->dim);
         x += font_draw(FONT_REGULAR, 10, x, 3, t->dim, "\xE2\x86\x91\xE2\x86\x93 Vol") + 10;
+        if (ui->now.remote) x += font_draw(FONT_REGULAR, 10, x, 3, t->dim, "SELECT Devices") + 10;
         break;
     case UI_CAT_RECENT:
         hint(&x, ok, lvl == 0 ? "Open" : "Play", t->dim);
@@ -434,11 +443,22 @@ static void draw_top(const ui_state *ui)
     font_draw(FONT_REGULAR, 10, right, 3, t->dim, volume);
     right -= 15;
     font_icon(ui->volume > 0 ? ICON_VOLUME : ICON_VOLUME_MUTE, 12, right, 5, t->dim);
+    if (ui->now.remote) {
+        right -= 20;
+        font_icon(ICON_DEVICES, 12, right, 5, color_fade(t->progress, alpha));
+    }
+    if (ui->locked) {
+        right -= 20;
+        font_icon_solid(ICON_LOCK, 12, right, 5, t->dim);
+    }
 }
 
-static void draw_categories(const ui_state *ui)
+static void draw_categories(const ui_state *ui, float alpha)
 {
-    const ui_theme *t = &ui->theme;
+    ui_theme faded = ui->theme;
+    faded.icons = color_fade(faded.icons, alpha);
+    faded.text = color_fade(faded.text, alpha);
+    const ui_theme *t = &faded;
     for (int i = 0; i < ui->cat_count; ++i) {
         const int cat = ui->cat_order[i];
         float d = (float)i - ui->cat_pos;
@@ -458,6 +478,13 @@ static void draw_categories(const ui_state *ui)
     }
 }
 
+/* What a cover shows until its image is there: the row's own color, or one
+ * plain grey in flat themes. */
+static uint32_t placeholder(const ui_state *ui, uint32_t color)
+{
+    return ui->theme.flat ? color_mix(ui->theme.surface, ui->theme.text, 0.08f) : color;
+}
+
 static void draw_cover(r_tex *tex, uint32_t color, int circle, float x, float y, float size,
                        float alpha, int note)
 {
@@ -472,6 +499,26 @@ static void draw_cover(r_tex *tex, uint32_t color, int circle, float x, float y,
         int icon = (int)(size * 0.4f);
         font_icon(ICON_MUSIC, icon, x + (size - icon) / 2, y + (size - icon) / 2,
                   color_fade(0xBFFFFFFFu, alpha));
+    }
+}
+
+/* The loading spinner: a 270-degree arc turning about once a second, bright
+ * at its head and fading into base (the color behind it) at its tail. Built
+ * from overlapping opaque dots, so the overlaps do not show. */
+static void draw_spinner(const ui_state *ui, float cx, float cy, float radius, uint32_t color,
+                         uint32_t base, float alpha)
+{
+    if (alpha <= 0.01f) return;
+    const int dots = 12 + (int)(radius * 2.0f);
+    const float dot = radius * 0.34f + 1.0f;
+    const float head = ui->spin * 6.2831853f * 1.1f;
+    /* Tail first, so the head is drawn on top. */
+    for (int i = dots - 1; i >= 0; --i) {
+        const float f = (float)i / (float)dots;
+        const float angle = head - f * 4.712389f;
+        const float x = cx + cosf(angle) * radius, y = cy + sinf(angle) * radius;
+        const uint32_t c = color_mix(color, base | 0xFF000000u, f * 0.9f);
+        draw_disc(x - dot / 2, y - dot / 2, dot, color_fade(c, alpha));
     }
 }
 
@@ -517,14 +564,21 @@ static void draw_list(const ui_state *ui, const ui_list *list, float scroll, flo
                       "\xE2\x86\x91\xE2\x86\x93");
         }
         float tx = cx;
-        if (row->icon && !list->plain) {
+        if (row->icon && !list->plain && t->flat) {
+            /* Flat: the icon alone, a little larger. A theme's own color stays
+             * on it; something switched off is dimmed. */
+            const int icon = (int)(size * 0.6f);
+            const uint32_t c = row->swatch ? row->color : row->color == UI_ROW_OFF ? t->dim : t->text;
+            font_icon(row->icon, icon, cx + (size - icon) / 2, y + (size - icon) / 2, color_fade(c, a));
+            tx += size + 10;
+        } else if (row->icon && !list->plain) {
             draw_round_rect(cx, y, size, size, size >= 40 ? 8.0f : 5.0f, color_fade(row->color, a));
             const int icon = (int)(size * 0.5f);
             font_icon(row->icon, icon, cx + (size - icon) / 2, y + (size - icon) / 2,
                       color_fade(0xFFFFFFFFu, a));
             tx += size + 10;
         } else if (st->covers && !list->plain) {
-            draw_cover(row->cover, row->color, row->round, cx, y, size, a, s > 0.5f);
+            draw_cover(row->cover, placeholder(ui, row->color), row->round, cx, y, size, a, s > 0.5f);
             tx += size + 10;
         } else if (row->playing) {
             /* Without covers, a bar marks the playing row. */
@@ -618,7 +672,10 @@ static float draw_controls(const ui_state *ui, float x, float cy, float alpha)
     const ui_theme *t = &ui->theme;
     const ui_now *n = &ui->now;
     font_icon(ICON_SKIP_BACK, 20, x, cy - 10, color_fade(t->text, alpha));
-    draw_round_rect(x + 38, cy - 19, 38, 38, 19, color_fade(t->accent, alpha));
+    /* The icon is cut out of the circle (drawn in the background color). Flat
+     * themes use a circle in the text color (white), the others the accent. */
+    draw_round_rect(x + 38, cy - 19, 38, 38, 19,
+                    color_fade(t->flat ? t->text : t->accent, alpha));
     font_icon(n->paused ? ICON_PLAY : ICON_PAUSE, 16, x + 49, cy - 8, color_fade(t->bg, alpha));
     font_icon(ICON_SKIP_FORWARD, 20, x + 94, cy - 10, color_fade(t->text, alpha));
     /* Shuffle and repeat, lit in the accent color when on. */
@@ -640,21 +697,34 @@ static void draw_next(const ui_state *ui, float from, float right, float y, floa
     font_draw_fit(FONT_REGULAR, 10, right - nw, y, color_fade(ui->theme.dim, alpha), next, max_w);
 }
 
+/* Without the top bar and the categories (pocket), Now Playing moves up to
+ * the middle of the screen, gliding there as the slide closes and back down
+ * as it opens. */
+static float now_shift(const ui_state *ui)
+{
+    return -40.0f * ui->pocket_pos;
+}
+
 static void draw_now_centered(const ui_state *ui, float alpha, float slide)
 {
     const ui_theme *t = &ui->theme;
     const ui_now *n = &ui->now;
-    const float size = 104, cx = (SCREEN_W - size) / 2 + slide, cy = 86;
-    draw_cover(n->cover, n->color, 0, cx, cy, size, alpha, 1);
+    const float size = 104, cx = (SCREEN_W - size) / 2 + slide, cy = 86 + now_shift(ui);
+    draw_cover(n->cover, placeholder(ui, n->color), 0, cx, cy, size, alpha, !n->cover_loading);
+    if (!n->cover && n->cover_loading)
+        draw_spinner(ui, cx + size / 2, cy + size / 2, size * 0.14f, 0xFFFFFFFFu, placeholder(ui, n->color), alpha * 0.8f);
     const float w = SCREEN_W - 80;
     float tw = fminf(font_width(FONT_XBOLD, 17, n->title), w);
     font_draw_fit(FONT_XBOLD, 17, (SCREEN_W - tw) / 2 + slide, cy + size + 4, color_fade(t->text, alpha),
                   n->title, w);
-    const char *sub = n->loading ? "Loading\xE2\x80\xA6" : n->artist;
-    float sw = fminf(font_width(FONT_REGULAR, 12, sub), w);
-    font_draw_fit(FONT_REGULAR, 12, (SCREEN_W - sw) / 2 + slide, cy + size + 26,
-                  color_fade(color_mix(t->dim, t->text, 0.5f), alpha), sub, w);
-    const float bar_x = 110 + slide, bar_w = SCREEN_W - 220, bar_y = 247;
+    if (n->loading) {
+        draw_spinner(ui, SCREEN_W / 2.0f + slide, cy + size + 34, 6, t->accent, t->bg, alpha);
+    } else {
+        float sw = fminf(font_width(FONT_REGULAR, 12, n->artist), w);
+        font_draw_fit(FONT_REGULAR, 12, (SCREEN_W - sw) / 2 + slide, cy + size + 26,
+                      color_fade(color_mix(t->dim, t->text, 0.5f), alpha), n->artist, w);
+    }
+    const float bar_x = 110 + slide, bar_w = SCREEN_W - 220, bar_y = 247 + now_shift(ui);
     draw_round_rect(bar_x, bar_y, bar_w, 4, 2, color_fade(color_mix(t->bg, t->dim, 0.25f), alpha));
     float f = n->dur_ms ? clampf((float)n->pos_ms / (float)n->dur_ms, 0, 1) : 0;
     draw_round_rect(bar_x, bar_y, bar_w * f, 4, 2, color_fade(t->progress, alpha));
@@ -672,7 +742,9 @@ static void draw_now_centered(const ui_state *ui, float alpha, float slide)
               color_fade(n->shuffle ? t->accent : t->dim, alpha));
     font_icon(n->repeat == 2 ? ICON_REPEAT_ONE : ICON_REPEAT, 14, SCREEN_W - 42 + slide, bar_y - 5,
               color_fade(n->repeat ? t->accent : t->dim, alpha));
-    if (n->remote) font_icon(ICON_CAST, 14, cx + size + 8, cy, color_fade(t->accent, alpha));
+    /* Beside the cover: there is no line left under the artist. */
+    font_draw_fit(FONT_REGULAR, 10, cx + size + 10, cy + size - 15, color_fade(t->progress, alpha),
+                  n->device, SCREEN_W - 14 - (cx - slide + size + 10));
 }
 
 /* Faint spectrum bars along the bottom edge, under the Now Playing screen. */
@@ -692,9 +764,10 @@ static void draw_now(const ui_state *ui, float alpha, float slide)
     const ui_theme *t = &ui->theme;
     const ui_now *n = &ui->now;
     if (n->active && ui->style.visualizer) draw_visualizer(ui, alpha);
+    const float dy = now_shift(ui);
     if (!n->active) {
-        font_draw(FONT_BOLD, 15, 100 + slide, 120, color_fade(t->text, alpha), "Nothing playing");
-        font_draw(FONT_REGULAR, 12, 100 + slide, 142, color_fade(t->dim, alpha),
+        font_draw(FONT_BOLD, 15, 100 + slide, 120 + dy, color_fade(t->text, alpha), "Nothing playing");
+        font_draw(FONT_REGULAR, 12, 100 + slide, 142 + dy, color_fade(t->dim, alpha),
                   "Pick a song in Liked Songs, Playlists or Search.");
         return;
     }
@@ -703,8 +776,13 @@ static void draw_now(const ui_state *ui, float alpha, float slide)
         return;
     }
     const int text_only = ui->style.now_layout == UI_NOW_TEXT;
-    const float cx = 30 + slide, cy = 92, size = text_only ? 0.0f : 150.0f;
-    if (!text_only) draw_cover(n->cover, n->color, 0, cx, cy, size, alpha, 1);
+    const float cx = 30 + slide, cy = 92 + dy, size = text_only ? 0.0f : 150.0f;
+    if (!text_only) {
+        draw_cover(n->cover, placeholder(ui, n->color), 0, cx, cy, size, alpha, !n->cover_loading);
+        if (!n->cover && n->cover_loading)
+            draw_spinner(ui, cx + size / 2, cy + size / 2, size * 0.14f, 0xFFFFFFFFu, placeholder(ui, n->color),
+                         alpha * 0.8f);
+    }
 
     const float x = text_only ? 40 + slide : cx + size + 18, w = SCREEN_W - 24 - x;
     const int title = text_only ? 24 : 20, artist = text_only ? 15 : 13, album = text_only ? 12 : 11;
@@ -714,14 +792,32 @@ static void draw_now(const ui_state *ui, float alpha, float slide)
     font_draw_fit(FONT_REGULAR, artist, x, y, color_fade(color_mix(t->dim, t->text, 0.5f), alpha),
                   n->artist, w);
     y += font_line_height(FONT_REGULAR, artist);
-    font_draw_fit(FONT_REGULAR, album, x, y, color_fade(t->dim, alpha),
-                  n->loading ? "Loading\xE2\x80\xA6" : n->album, w);
+    /* The album, then where it plays from (or the spinner while it loads). */
+    if (n->album[0]) {
+        font_draw_fit(FONT_REGULAR, album, x, y, color_fade(color_mix(t->dim, t->text, 0.25f), alpha),
+                      n->album, w);
+        y += font_line_height(FONT_REGULAR, album);
+    }
+    if (n->loading) {
+        const float r = (float)album * 0.45f;
+        draw_spinner(ui, x + r + 1, y + font_line_height(FONT_REGULAR, album) / 2, r, t->accent, t->bg,
+                     alpha);
+    } else {
+        font_draw_fit(FONT_REGULAR, album, x, y, color_fade(t->dim, alpha), n->from, text_only && n->device[0] ? w / 2 - 10 : w);
+    }
+    /* The device under it; the larger text layout only has room beside it. */
+    float device_x = x, device_w = w;
+    if (text_only && (n->loading || n->from[0])) {
+        device_w = fminf(font_width(FONT_REGULAR, album, n->device) + 1, w / 2);
+        device_x = x + w - device_w;
+    } else if (n->loading || n->from[0]) {
+        y += font_line_height(FONT_REGULAR, album);
+    }
+    font_draw_fit(FONT_REGULAR, album, device_x, y, color_fade(t->progress, alpha), n->device, device_w);
 
-    draw_seek_bar(ui, x, 200, w, alpha);
-    const float end = draw_controls(ui, x, 241, alpha);
-    if (n->remote)
-        font_icon(ICON_CAST, 14, x + w - 14, cy - 2, color_fade(t->accent, alpha));
-    draw_next(ui, end, x + w, 241 - 6, alpha);
+    draw_seek_bar(ui, x, 200 + dy, w, alpha);
+    const float end = draw_controls(ui, x, 241 + dy, alpha);
+    draw_next(ui, end, x + w, 241 - 6 + dy, alpha);
 }
 
 static void draw_mini(const ui_state *ui)
@@ -731,7 +827,7 @@ static void draw_mini(const ui_state *ui)
     const float y = SCREEN_H - MINI_H;
     r_rect(0, y, SCREEN_W, MINI_H, t->player_bar);
     draw_progress(ui, 0, y, SCREEN_W, 2, 1.0f);
-    draw_cover(n->cover, n->color, 0, 12, y + 7, 22, 1.0f, 0);
+    draw_cover(n->cover, placeholder(ui, n->color), 0, 12, y + 7, 22, 1.0f, 0);
 
     char span[48], pos[16], dur[16];
     format_time(n->pos_ms, pos, sizeof pos);
@@ -740,7 +836,11 @@ static void draw_mini(const ui_state *ui)
     float right = SCREEN_W - 12 - 14;
     font_icon(n->paused ? ICON_PLAY : ICON_PAUSE, 14, right, y + 11, t->text);
     right -= 10 + font_width(FONT_REGULAR, 10, span);
-    font_draw(FONT_REGULAR, 10, right, y + 10, t->dim, n->loading ? "" : span);
+    if (n->loading)
+        draw_spinner(ui, right + font_width(FONT_REGULAR, 10, span) - 5, y + MINI_H / 2.0f, 5,
+                     t->accent, t->player_bar, 1.0f);
+    else
+        font_draw(FONT_REGULAR, 10, right, y + 10, t->dim, span);
 
     float x = 42;
     float tw = font_draw_fit(FONT_BOLD, 12, x, y + 9, t->text, n->title, right - x - 80);
@@ -767,6 +867,7 @@ void ui_prebake(const ui_state *ui)
 void ui_draw(const ui_state *ui)
 {
     const ui_theme *t = &ui->theme;
+    font_icons_filled(t->flat);
     r_clip(0, 0, 0, 0);
     if (ui->style.backdrop) {
         int w, h;
@@ -776,8 +877,28 @@ void ui_draw(const ui_state *ui)
     } else {
         r_rect(0, 0, SCREEN_W, SCREEN_H, t->bg);
     }
-    draw_top(ui);
-    draw_categories(ui);
+    /* The top bar and the categories fade out as the slide closes. */
+    const float chrome = 1.0f - ui->pocket_pos;
+    if (chrome > 0.01f) {
+        draw_top(ui, chrome);
+        draw_categories(ui, chrome);
+    }
+    /* Without the top bar, the clock (if chosen) and the lock keep its corner. */
+    if (ui->pocket_pos > 0.01f) {
+        const float a = ui->pocket_pos;
+        float right = SCREEN_W - 14;
+        if (ui->style.compact_clock && ui->clock[0]) {
+            right -= font_width(FONT_BOLD, 10, ui->clock);
+            font_draw(FONT_BOLD, 10, right, 3, color_fade(t->text, a), ui->clock);
+            right -= 8;
+        }
+        if (ui->now.remote) {
+            right -= 12;
+            font_icon(ICON_DEVICES, 12, right, 5, color_fade(t->progress, a));
+            right -= 8;
+        }
+        if (ui->locked) font_icon_solid(ICON_LOCK, 12, right - 12, 5, color_fade(t->dim, a));
+    }
 
     const int mini = ui->now.active && ui->cat != UI_CAT_NOW;
     const float bottom = (float)(mini ? SCREEN_H - MINI_H : SCREEN_H);

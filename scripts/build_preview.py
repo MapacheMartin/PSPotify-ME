@@ -114,7 +114,8 @@ def build_web(library=None):
            *[str(ROOT / s) for s in SOURCES],
            "--preload-file", f"{ROOT / 'themes'}@/themes",
            *[a for name in ("MPLUSRounded1c-Regular.ttf", "MPLUSRounded1c-Bold.ttf",
-                            "MPLUSRounded1c-ExtraBold.ttf", "lucide.ttf")
+                            "MPLUSRounded1c-ExtraBold.ttf", "lucide.ttf",
+                            "phosphor-fill.ttf")
              for a in ("--preload-file", f"{fonts / name}@/.deps/fonts/{name}")],
            "-o", "build-web/pspotify.mjs"]  # relative: the path ends up in the .mjs
     if library:

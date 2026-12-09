@@ -43,7 +43,11 @@ typedef struct ui_row {
     uint8_t round;      /* artists: circular cover */
     uint8_t playing;    /* the row of the track that is playing */
     unsigned icon;      /* optional: an icon (ICON_*) on the color instead of a cover */
+    uint8_t swatch;     /* color is a theme's own: kept on the icon in flat themes */
 } ui_row;
+
+/* Row color for something switched off (a hidden category, updates off). */
+#define UI_ROW_OFF 0xFF3A3F4Au
 
 typedef struct ui_list {
     char header[96];    /* shown above an opened list, e.g. the playlist name */
@@ -60,12 +64,17 @@ typedef struct ui_now {
     int shuffle;        /* 1: queue plays in random order */
     int repeat;         /* 0 off, 1 the whole queue, 2 this track */
     int seeking;        /* pos_ms is a seek preview while L/R is held */
-    int remote;         /* controlled from another device (Spotify Connect) */
+    int remote;         /* Spotify Connect is on: its icon, and SELECT lists the devices */
     char title[128], artist[128], album[128], next[128];
+    /* Under the album: where it plays from ("From Liked Songs"), or why it
+     * could not play. */
+    char from[128];
+    char device[64];    /* under that, with Spotify Connect: "Playing on PSP Go" */
     unsigned pos_ms, dur_ms;
     uint32_t color;
     r_tex *cover;
     float spectrum[16]; /* band levels 0..1 for the visualizer, low to high */
+    int cover_loading;  /* the cover is still downloading: a spinner on its placeholder */
 } ui_now;
 
 typedef enum {
@@ -80,6 +89,7 @@ typedef enum {
     UI_EV_OPTIONS,      /* category, level, index: △ */
     UI_EV_SHUFFLE,      /* △ on Now Playing */
     UI_EV_REPEAT,       /* ✕ on Now Playing */
+    UI_EV_DEVICES,      /* SELECT on Now Playing: where to play */
     UI_EV_MENU,         /* value: chosen menu item; category, level, index: its row */
     UI_EV_MOVE,         /* value: -1 or +1; index: the row before it moved */
     UI_EV_ADJUST,       /* value: -1 or +1: ←/→ or ✕ (+1) on a row of an adjustable list */
@@ -120,6 +130,7 @@ typedef struct ui_style {
     int lr_mode;        /* UI_LR_*: a tap changes track and holding seeks, or one of them */
     int volume_step;    /* percent per ↑/↓ on Now Playing; 0 = 5 */
     int visualizer;     /* bars from now.spectrum along the bottom of Now Playing */
+    int compact_clock;  /* the clock stays on the compact Now Playing (pocket) */
     /* Drawn stretched over the whole screen under everything (a wallpaper
      * or a blurred cover), then covered by the background color at
      * backdrop_dim (0..1). Owned by the host; NULL for a plain background. */
@@ -148,6 +159,12 @@ typedef struct ui_state {
     int cat_order[UI_CATS], cat_count;
     ui_menu menu;
     int moving;             /* a row of a movable list is picked up */
+    /* Set by the host (the PSP Go's slide is closed): Now Playing alone,
+     * without the top bar or the categories, moved up to the middle; ←/→ do
+     * not change category. */
+    int pocket;
+    /* Set by the host: the HOLD switch is on (a lock in the corner). */
+    int locked;
     char toast[64];         /* a short note at the bottom, e.g. "Added to queue" */
     float toast_left;
     ui_event events[UI_MAX_EVENTS];
@@ -155,6 +172,8 @@ typedef struct ui_state {
 
     /* Internal: animation and input state. */
     float cat_pos, scroll[UI_CATS][2], level_pos[UI_CATS], menu_pos;
+    float spin;             /* seconds, for the loading spinners */
+    float pocket_pos;       /* 0 normal .. 1 pocket, eased */
     unsigned buttons;
     float repeat_at, lr_held, lr_seek_at;
 } ui_state;

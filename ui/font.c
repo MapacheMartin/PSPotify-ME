@@ -21,6 +21,16 @@ static int text_extras[] = {
 
 static int icon_codepoints[] = { ICON_LIST };
 #define ICON_SLOTS ((int)(sizeof icon_codepoints / sizeof icon_codepoints[0]))
+/* Slot for slot the filled versions; 0 has none (its slot bakes .notdef). */
+static int filled_codepoints[] = { ICON_FILLED_LIST };
+_Static_assert(sizeof filled_codepoints == sizeof icon_codepoints,
+               "ICON_FILLED_LIST must match ICON_LIST");
+static int icons_filled;
+
+static int is_icon_face(font_face face)
+{
+    return face == FONT_ICONS || face == FONT_ICONS_FILLED;
+}
 
 typedef struct atlas {
     int used;
@@ -53,7 +63,7 @@ int font_load(font_face face, const uint8_t *ttf, size_t len)
 
 static int bake(atlas *a)
 {
-    const int slots = a->face == FONT_ICONS ? ICON_SLOTS : TEXT_SLOTS;
+    const int slots = is_icon_face(a->face) ? ICON_SLOTS : TEXT_SLOTS;
     a->chars = calloc((size_t)slots, sizeof *a->chars);
     if (!a->chars) return -1;
     /* Smallest power-of-two atlas the glyphs fit in (the PSP's GE wants
@@ -68,9 +78,10 @@ static int bake(atlas *a)
             int n = 0;
             memset(ranges, 0, sizeof ranges);
             float font_size = STBTT_POINT_SIZE((float)a->size);
-            if (a->face == FONT_ICONS) {
+            if (is_icon_face(a->face)) {
                 ranges[n].font_size = font_size;
-                ranges[n].array_of_unicode_codepoints = icon_codepoints;
+                ranges[n].array_of_unicode_codepoints =
+                    a->face == FONT_ICONS_FILLED ? filled_codepoints : icon_codepoints;
                 ranges[n].num_chars = ICON_SLOTS;
                 ranges[n].chardata_for_range = a->chars;
                 ++n;
@@ -96,7 +107,7 @@ static int bake(atlas *a)
         }
         if (ok) {
             /* Icons are drawn scaled between baked sizes, so filter them. */
-            a->tex = r_tex_create_alpha(w, h, pixels, a->face == FONT_ICONS);
+            a->tex = r_tex_create_alpha(w, h, pixels, is_icon_face(a->face));
             a->w = w;
             a->h = h;
             free(pixels);
@@ -226,7 +237,12 @@ float font_line_height(font_face face, int size)
     return a ? a->ascent - a->descent : (float)size;
 }
 
-void font_icon(unsigned codepoint, int size, float x, float y, uint32_t color)
+void font_icons_filled(int on)
+{
+    icons_filled = on;
+}
+
+static void draw_icon(unsigned codepoint, int size, float x, float y, uint32_t color, int filled)
 {
     /* Icons are baked at a few sizes and scaled in between, so animated
      * sizes (the category row) do not each need an atlas. */
@@ -237,18 +253,31 @@ void font_icon(unsigned codepoint, int size, float x, float y, uint32_t color)
             bake_size = baked[i];
             break;
         }
-    atlas *a = get_atlas(FONT_ICONS, bake_size);
-    if (!a) return;
     int slot = -1;
     for (int i = 0; i < ICON_SLOTS; ++i)
         if ((unsigned)icon_codepoints[i] == codepoint) slot = i;
     if (slot < 0) return;
-    /* Lucide glyphs fill the em square, which sits on the baseline. */
-    float pen = 0, baseline = (float)bake_size, k = (float)size / (float)bake_size;
+    if (filled && (!faces[FONT_ICONS_FILLED].loaded || !filled_codepoints[slot])) filled = 0;
+    atlas *a = get_atlas(filled ? FONT_ICONS_FILLED : FONT_ICONS, bake_size);
+    if (!a) return;
+    /* The glyphs fill the em square, whose top is the ascent: the full em
+     * for Lucide, 15/16 of it for Phosphor (whose em goes below the
+     * baseline). */
+    float pen = 0, baseline = a->ascent, k = (float)size / (float)bake_size;
     stbtt_aligned_quad q;
     stbtt_GetPackedQuad(a->chars, a->w, a->h, slot, &pen, &baseline, &q, 0);
     if (q.x1 > q.x0)
         r_tex_draw(a->tex, q.s0 * a->w, q.t0 * a->h, (q.s1 - q.s0) * a->w, (q.t1 - q.t0) * a->h,
                    floorf(x + 0.5f) + q.x0 * k, floorf(y + 0.5f) + q.y0 * k,
                    (q.x1 - q.x0) * k, (q.y1 - q.y0) * k, color);
+}
+
+void font_icon(unsigned codepoint, int size, float x, float y, uint32_t color)
+{
+    draw_icon(codepoint, size, x, y, color, icons_filled);
+}
+
+void font_icon_solid(unsigned codepoint, int size, float x, float y, uint32_t color)
+{
+    draw_icon(codepoint, size, x, y, color, 1);
 }

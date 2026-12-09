@@ -3,7 +3,8 @@
 /* Anti-aliased text from TrueType fonts (stb_truetype). Each face and pixel
  * size is baked once into an atlas texture covering Latin-1, Latin
  * Extended-A (Turkish and most European letters) and common punctuation;
- * other characters draw as '?'. The icon face holds the Lucide icons. */
+ * other characters draw as '?'. The icon faces hold the Lucide icons and
+ * Phosphor's filled versions of them. */
 #include <stddef.h>
 #include <stdint.h>
 
@@ -12,6 +13,7 @@ typedef enum {
     FONT_BOLD,
     FONT_XBOLD,
     FONT_ICONS,
+    FONT_ICONS_FILLED,  /* optional */
     FONT_FACES
 } font_face;
 
@@ -28,7 +30,12 @@ float font_draw_fit(font_face face, int size, float x, float y, uint32_t color,
 /* Line height (ascent - descent) for vertical layout. */
 float font_line_height(font_face face, int size);
 
-/* One icon from FONT_ICONS, drawn in a size x size box at (x, y). */
+/* One icon (an ICON_* codepoint), drawn in a size x size box at (x, y):
+ * filled while font_icons_filled is on and it has a filled version. */
 void font_icon(unsigned codepoint, int size, float x, float y, uint32_t color);
+/* The filled version whatever the style, when there is one. */
+void font_icon_solid(unsigned codepoint, int size, float x, float y, uint32_t color);
+/* The icon style of the theme on screen: 1 filled, 0 outline. */
+void font_icons_filled(int on);
 
 #endif

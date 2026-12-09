@@ -45,6 +45,16 @@ void draw_round_rect(float x, float y, float w, float h, float r, uint32_t argb)
     r_rect(x + r, y + h - r, w - 2 * r, r, argb);
 }
 
+void draw_disc(float x, float y, float d, uint32_t argb)
+{
+    if (d <= 0 || (argb >> 24) == 0) return;
+    if (!disc) {
+        r_rect(x, y, d, d, argb);
+        return;
+    }
+    r_tex_draw(disc, 0, 0, DISC, DISC, x, y, d, d, argb);
+}
+
 uint32_t color_fade(uint32_t argb, float a)
 {
     if (a <= 0.0f) return argb & 0x00FFFFFFu;
