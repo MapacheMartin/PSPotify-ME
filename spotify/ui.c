@@ -161,8 +161,9 @@ static SceInt64 power_quiet_until;     /* switch events right after waking */
 static int order[MAX_TRACKS];
 static volatile int order_len;
 /* Songs added with "Add to queue": appended to queue[] and slotted into the
- * play order right after the playing one (after earlier additions). */
-static unsigned char queued[MAX_TRACKS];
+ * play order right after the playing one (after earlier additions).
+ * queue_from: that, its list, or a recommendation (CONNECT_FROM_). */
+static unsigned char queue_from[MAX_TRACKS];
 /* Spotify's name for the song's place in its list, when another device gave
  * it; queue_mixed: there are songs here that are not in queue_uri's list. */
 static char queue_uid[MAX_TRACKS][CONNECT_UID];
@@ -1325,11 +1326,11 @@ static int queue_add(const spotify_track *t)
     const int q = queue_len;
     if (q >= MAX_TRACKS) return -1;
     queue[q] = *t;
-    queued[q] = 1;
+    queue_from[q] = CONNECT_FROM_USER;
     queue_uid[q][0] = '\0';
     queue_mixed = 1;
     int at = order_position(current_index) + 1;
-    while (at < order_len && queued[order[at]]) ++at;
+    while (at < order_len && queue_from[order[at]] == CONNECT_FROM_USER) ++at;
     memmove(&order[at + 1], &order[at], sizeof order[0] * (size_t)(order_len - at));
     order[at] = q;
     queue_len = q + 1;
@@ -1408,7 +1409,7 @@ static void radio_request(void)
 
 /* Adds the songs not in the queue yet (no other versions either) to its end.
  * Returns how many were added. */
-static int radio_append(const spotify_track *t, int count)
+static int radio_append(const spotify_track *t, int count, int from)
 {
     int added = 0;
     for (int i = 0; i < count && queue_len < MAX_TRACKS; ++i) {
@@ -1417,7 +1418,7 @@ static int radio_append(const spotify_track *t, int count)
         if (dup) continue;
         const int q = queue_len;
         queue[q] = t[i];
-        queued[q] = 0;
+        queue_from[q] = (unsigned char)from;
         queue_uid[q][0] = '\0';
         queue_mixed = 1;
         order[order_len] = q;
@@ -1565,7 +1566,7 @@ static void play_from(const spotify_track *tracks, int count, int idx, int key, 
                              waited < 50; ++waited)
             sceKernelDelayThread(10000);
         memcpy(queue, tracks, sizeof tracks[0] * (size_t)count);
-        memset(queued, 0, sizeof queued);
+        memset(queue_from, 0, sizeof queue_from);
         memset(queue_uid, 0, sizeof queue_uid);
         queue_mixed = 0;
         queue_len = count;
@@ -1584,10 +1585,10 @@ static void radio_update(void)
     if (radio_done_seq == radio_req_seq && radio_shown_seq != radio_done_seq) {
         radio_shown_seq = radio_done_seq;
         const int n = radio_done_count;
-        int added = n > 0 ? radio_append(radio_found, n) : 0;
+        int added = n > 0 ? radio_append(radio_found, n, CONNECT_FROM_SPOTIFY) : 0;
         if (n <= 0 && radio_batches == 0) {
             log_printf("UI: autoplay unavailable (%d); the search results follow\n", n);
-            added = radio_append(radio_fallback, radio_fallback_count);
+            added = radio_append(radio_fallback, radio_fallback_count, CONNECT_FROM_LIST);
             radio_exhausted = 1;
         } else {
             log_printf("UI: autoplay added %d of %d songs\n", added, n);
@@ -2187,7 +2188,7 @@ static void sync_state(void)
                 const int qi = order[at];
                 queue_view[count] = qi;
                 track_rows(&queue[qi], 1, &queue_rows[count]);
-                if (queued[qi]) {
+                if (queue_from[qi] == CONNECT_FROM_USER) {
                     char sub[96];
                     snprintf(sub, sizeof sub, "Queued \xC2\xB7 %.80s", queue[qi].artist);
                     copy_text(queue_rows[count].subtitle, sizeof queue_rows[count].subtitle, sub);
@@ -2515,10 +2516,11 @@ static void keep_remote_order(int idx, const connect_next *next, int count)
             if (queue_len >= MAX_TRACKS || !s->has_details) continue;
             q = queue_len;
             queue[q] = s->track;
-            queued[q] = (unsigned char)by_hand;
+            queue_from[q] = by_hand ? CONNECT_FROM_USER : CONNECT_FROM_LIST;
             queue_len = q + 1;
             queue_mixed = 1;
         }
+        if (!strcmp(s->provider, "autoplay")) queue_from[q] = CONNECT_FROM_SPOTIFY;
         copy_text(queue_uid[q], sizeof queue_uid[q], s->uid);
         used[q] = 1;
         next_order[n++] = q;
@@ -2559,6 +2561,7 @@ static void handle_connect(void)
         play_from(c.tracks, c.count, c.index, connect_key--, "Spotify Connect", c.context_uri);
         if (c.index >= 0 && c.index < c.count) {
             copy_text(queue_uid[c.index], sizeof queue_uid[c.index], c.uid);
+            if (c.recommended) queue_from[c.index] = CONNECT_FROM_SPOTIFY;
             keep_remote_order(c.index, c.next, c.next_count);
         }
         connect_command_done();
@@ -2609,7 +2612,7 @@ static void report_connect(void)
     if (s.active) {
         copy_text(s.track_id, sizeof s.track_id, queue[idx].id);
         copy_text(s.uid, sizeof s.uid, queue_uid[idx]);
-        s.queued = queued[idx];
+        s.from = queue_from[idx];
         copy_text(s.context_uri, sizeof s.context_uri, queue_uri);
         s.position_ms = control.position_ms;
         s.duration_ms = queue[idx].duration_ms;
@@ -2632,7 +2635,7 @@ static void report_connect(void)
             copy_text(list[n].id, sizeof list[n].id, queue[q].id);
             copy_text(list[n].uid, sizeof list[n].uid, queue_uid[q]);
             list[n].key = q;
-            list[n++].queued = queued[q];
+            list[n++].from = queue_from[q];
         }
         connect_report_next(list, n);
     }
@@ -2695,7 +2698,13 @@ static int send_music(const char *device_id)
     for (int i = at; i < order_len && whole; ++i) whole = order[i] == i;
     memset(&l, 0, sizeof l);
     if (listed) copy_text(l.context_uri, sizeof l.context_uri, queue_uri);
-    l.whole = whole;
+    /* Recommendations: Spotify moves them as such (connect.c, in_station). */
+    int next_at = at;
+    while (next_at < order_len && (queue_from[order[next_at]] == CONNECT_FROM_USER ||
+                                   (next_at == at && !listed)))
+        ++next_at;
+    l.whole = whole || (queue_uri[0] && next_at < order_len &&
+                        queue_from[order[next_at]] == CONNECT_FROM_SPOTIFY);
     for (; at < order_len && l.count < CONNECT_LIST_MAX; ++at) {
         const spotify_track *t = &queue[order[at]];
         if (strlen(t->id) == 22) copy_text(l.ids[l.count++], sizeof l.ids[0], t->id);

@@ -76,6 +76,7 @@ static spotify_track left_track;
 static char left_uid[CONNECT_UID];
 static SceInt64 left_at;
 static unsigned int left_position;
+static int left_recommended, play_recommended;
 /* What goes with play_tracks in a CONNECT_PLAY. */
 static connect_next play_next[CONNECT_NEXT_MAX];
 static int play_next_count, play_next_known;
@@ -394,10 +395,123 @@ static void pbw_msg(pbw *w, unsigned int field, const pbw *inner)
 /* ------------------------------------------------------------ state */
 
 /* PutStateRequest (connect.proto) for this device and what it plays. */
+static void pbw_entry(pbw *w, unsigned int field, const char *key, const char *value)
+{
+    uint8_t buf[256];
+    pbw entry = { buf, 0, sizeof buf, 0 };
+    pbw_str(&entry, 1, key);
+    pbw_str(&entry, 2, value);
+    pbw_msg(w, field, &entry);
+}
+
+static void upcoming_uid(const connect_upcoming *u, char uid[CONNECT_UID])
+{
+    if (u->uid[0]) memcpy(uid, u->uid, CONNECT_UID);
+    else snprintf(uid, CONNECT_UID, "psp%d", u->key);
+}
+
+/* 1 while the PSP plays recommendations: the song, or the next one after songs
+ * added by hand, is one; or the list is one song and they follow it.
+ * cluster_lock held. */
+static int in_station(const connect_status *s)
+{
+    if (strncmp(s->context_uri, "spotify:", 8)) return 0;
+    if (s->from == CONNECT_FROM_SPOTIFY) return 1;
+    if (s->from == CONNECT_FROM_LIST && strncmp(s->context_uri, "spotify:track:", 14)) return 0;
+    for (int i = 0; i < upcoming_count; ++i)
+        if (upcoming[i].from != CONNECT_FROM_USER) return upcoming[i].from == CONNECT_FROM_SPOTIFY;
+    return 0;
+}
+
+/* ContextTrack { uri 1, uid 2, metadata 4 } */
+static void handover_track(pbw *w, unsigned int field, const char *id, const char *uid, int from,
+                           const char *station)
+{
+    uint8_t buf[640];
+    char uri[48];
+    pbw t = { buf, 0, sizeof buf, 0 };
+    snprintf(uri, sizeof uri, "spotify:track:%.22s", id);
+    pbw_str(&t, 1, uri);
+    pbw_str(&t, 2, uid);
+    if (from == CONNECT_FROM_USER) pbw_entry(&t, 4, "is_queued", "true");
+    if (from == CONNECT_FROM_SPOTIFY) pbw_entry(&t, 4, "autoplay.is_autoplay", "true");
+    if (station) {
+        pbw_entry(&t, 4, "context_uri", station);
+        pbw_entry(&t, 4, "entity_uri", station);
+    }
+    pbw_msg(w, field, &t);
+}
+
+/* What a device that takes over gets (TransferState, see handle_transfer).
+ * Spotify makes it from the player state, but leaves recommendations out, and
+ * the other device then makes up its own: while they play, the PSP says it
+ * itself, as the apps do. Their station is the context, with its songs as a
+ * page; the list they came after is the main context. cluster_lock held. */
+static void build_handover(pbw *out, const connect_status *s, const pbw *options, int64_t now)
+{
+    static uint8_t page_buf[14336], context_buf[14592], session_buf[15360], queue_buf[4096];
+    char station[128], url[160], uid[CONNECT_UID], at_uid[CONNECT_UID] = "";
+    const char *rest = s->context_uri + 8;
+    if (!strncmp(rest, "station:", 8)) rest += 8;
+    snprintf(station, sizeof station, "spotify:station:%s", rest);
+    const char *song_uid = s->uid[0] ? s->uid : "pspnow";
+    const int by_hand = s->from == CONNECT_FROM_USER;
+
+    pbw page = { page_buf, 0, sizeof page_buf, 0 };
+    pbw queue = { queue_buf, 0, sizeof queue_buf, 0 };
+    handover_track(by_hand ? &queue : &page, by_hand ? 1 : 4, s->track_id, song_uid, s->from, NULL);
+    if (!by_hand) copy_text(at_uid, sizeof at_uid, song_uid, strlen(song_uid));
+    for (int i = 0; i < upcoming_count; ++i) {
+        const connect_upcoming *u = &upcoming[i];
+        const int user = u->from == CONNECT_FROM_USER;
+        pbw *to = user ? &queue : &page;
+        if (to->len + 700 > to->cap) continue;
+        upcoming_uid(u, uid);
+        if (!user && !at_uid[0]) memcpy(at_uid, uid, sizeof at_uid);
+        handover_track(to, user ? 1 : 4, u->id, uid, u->from, NULL);
+    }
+    if (by_hand) pbw_bool(&queue, 2, 1);        /* is_playing_queue */
+
+    uint8_t playback_buf[1024], main_buf[320], origin_buf[64];
+    pbw playback = { playback_buf, 0, sizeof playback_buf, 0 };
+    pbw_uint(&playback, 1, (uint64_t)now);
+    /* Some apps add the time since only to a position above 0. */
+    pbw_uint(&playback, 2, s->position_ms ? s->position_ms : 1);
+    pbw_double(&playback, 3, 1.0);
+    pbw_bool(&playback, 4, !s->playing);
+    handover_track(&playback, 5, s->track_id, song_uid, s->from, station);
+
+    pbw context = { context_buf, 0, sizeof context_buf, 0 };
+    snprintf(url, sizeof url, "context://%s", station);
+    pbw_str(&context, 1, station);
+    pbw_str(&context, 2, url);
+    pbw_msg(&context, 5, &page);
+    pbw main_context = { main_buf, 0, sizeof main_buf, 0 };
+    snprintf(station, sizeof station, "spotify:%s", rest);
+    snprintf(url, sizeof url, "context://%s", station);
+    pbw_str(&main_context, 1, station);
+    pbw_str(&main_context, 2, url);
+    pbw origin = { origin_buf, 0, sizeof origin_buf, 0 };
+    pbw_str(&origin, 1, "pspotify");
+
+    pbw session_msg = { session_buf, 0, sizeof session_buf, 0 };
+    pbw_msg(&session_msg, 1, &origin);
+    pbw_msg(&session_msg, 2, &context);
+    pbw_str(&session_msg, 3, at_uid);           /* current_uid */
+    pbw_msg(&session_msg, 8, &main_context);
+
+    pbw_msg(out, 1, options);
+    pbw_msg(out, 2, &playback);
+    pbw_msg(out, 3, &session_msg);
+    if (queue.len) pbw_msg(out, 4, &queue);
+}
+
 static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_status *s)
 {
     static uint8_t caps_buf[256], info_buf[1024], track_buf[384], options_buf[32],
-        player_buf[12288], device_buf[14336];
+        player_buf[14336], handover_buf[20480], device_buf[36864];
+    pbw handover = { handover_buf, 0, sizeof handover_buf, 0 };
+    static const char *const providers[] = { "context", "queue", "autoplay" };
     pbw caps = { caps_buf, 0, sizeof caps_buf, 0 };
     pbw_bool(&caps, 2, 1);                      /* can_be_player */
     pbw_bool(&caps, 5, 1);                      /* gaia_eq_connect_id */
@@ -434,7 +548,8 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
         /* Where the song is in its list: a device that takes over goes on
          * from there. */
         pbw_str(&track, 2, s->uid);
-        pbw_str(&track, 6, s->queued ? "queue" : "context");
+        if (s->from == CONNECT_FROM_SPOTIFY) pbw_entry(&track, 3, "autoplay.is_autoplay", "true");
+        pbw_str(&track, 6, providers[s->from]);
         pbw options = { options_buf, 0, sizeof options_buf, 0 };
         pbw_bool(&options, 1, s->shuffle);
         pbw_bool(&options, 2, s->repeat == 1);
@@ -456,22 +571,18 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
         /* next_tracks and queue_revision: the apps' queue view. */
         uint32_t revision = 2166136261u;
         lock_cluster();
+        if (in_station(s)) build_handover(&handover, s, &options, now);
         for (int i = 0; i < upcoming_count; ++i) {
             char uid[CONNECT_UID];
             track.len = 0;
             snprintf(uri, sizeof uri, "spotify:track:%.22s", upcoming[i].id);
-            if (upcoming[i].uid[0]) memcpy(uid, upcoming[i].uid, sizeof uid);
-            else snprintf(uid, sizeof uid, "psp%d", upcoming[i].key);
+            upcoming_uid(&upcoming[i], uid);
             pbw_str(&track, 1, uri);
             pbw_str(&track, 2, uid);
-            if (upcoming[i].queued) {
-                uint8_t meta_buf[24];
-                pbw meta = { meta_buf, 0, sizeof meta_buf, 0 };
-                pbw_str(&meta, 1, "is_queued");
-                pbw_str(&meta, 2, "true");
-                pbw_msg(&track, 3, &meta);
-            }
-            pbw_str(&track, 6, upcoming[i].queued ? "queue" : "context");
+            if (upcoming[i].from == CONNECT_FROM_USER) pbw_entry(&track, 3, "is_queued", "true");
+            if (upcoming[i].from == CONNECT_FROM_SPOTIFY)
+                pbw_entry(&track, 3, "autoplay.is_autoplay", "true");
+            pbw_str(&track, 6, providers[upcoming[i].from]);
             pbw_msg(&player, 20, &track);
             for (const char *p = upcoming[i].id; *p; ++p)
                 revision = (revision ^ (uint8_t)*p) * 16777619u;
@@ -486,6 +597,8 @@ static size_t build_state(uint8_t *out, size_t cap, int reason, const connect_st
     pbw device = { device_buf, 0, sizeof device_buf, 0 };
     pbw_msg(&device, 1, &info);
     pbw_msg(&device, 2, &player);
+    if (handover.overflow) log_printf("CONNECT: the handover does not fit\n");
+    else if (handover.len) pbw_msg(&device, 4, &handover);      /* transfer_data */
 
     pbw req = { out, 0, cap, 0 };
     pbw_msg(&req, 2, &device);
@@ -655,6 +768,8 @@ static void read_player(const uint8_t *data, size_t len, connect_cluster *c)
                 read_track(f.data, f.len, &c->track);
                 if (pb_find_bytes(f.data, f.len, 2, &uid, &uid_len) == 0)
                     copy_plain(c->uid, sizeof c->uid, uid, uid_len);
+                c->recommended = pb_find_bytes(f.data, f.len, 6, &uid, &uid_len) == 0 &&
+                                 uid_len == 8 && !memcmp(uid, "autoplay", 8);
             } else if (f.field == 20) {
                 read_next(f.data, f.len);
             } else if (f.field == 24) {
@@ -761,6 +876,7 @@ static void read_cluster(const uint8_t *data, size_t len)
         left_track = cluster_now.track;
         memcpy(left_uid, cluster_now.uid, sizeof left_uid);
         left_position = connect_position(&cluster_now);
+        left_recommended = cluster_now.recommended;
         left_at = sceKernelGetSystemTimeWide();
     }
     if (c.device_count != cluster_now.device_count)
@@ -860,7 +976,7 @@ static void take_over(void);
 static int put_state(int reason)
 {
     /* The reply holds the other device's whole queue before the devices. */
-    static uint8_t body[16384], cluster[160 * 1024];
+    static uint8_t body[40960], cluster[160 * 1024];
     connect_status s = current_status();
     if (reason == 4 && !s.active && status_sent.active) reason = 7;     /* BECAME_INACTIVE */
     if (s.active && !status_sent.active) started_playing_at = now_ms();
@@ -965,13 +1081,15 @@ static void take_queue(const char *id, spotify_track *cur)
     const connect_next *list = NULL;
     const spotify_track *playing = NULL;
     const char *uid = "";
-    int count = 0, from = 0;
+    int count = 0, from = 0, recommended = 0;
     if (cluster_now.other_active && cluster_now.track.id[0]) {
+        recommended = cluster_now.recommended;
         list = next_now;
         count = next_count;
         playing = &cluster_now.track;
         uid = cluster_now.uid;
     } else if (left_at && sceKernelGetSystemTimeWide() - left_at < 30ll * 1000 * 1000) {
+        recommended = left_recommended;
         list = left_next;
         count = left_count;
         playing = &left_track;
@@ -979,6 +1097,7 @@ static void take_queue(const char *id, spotify_track *cur)
     }
     if (playing && (!cur->id[0] || !strcmp(cur->id, playing->id))) {
         play_next_known = 1;
+        play_recommended = recommended;
         *cur = *playing;
         copy_text(play_uid, sizeof play_uid, uid, strlen(uid));
     } else if (playing) {
@@ -986,6 +1105,7 @@ static void take_queue(const char *id, spotify_track *cur)
         while (from < count && strcmp(list[from].track.id, cur->id)) ++from;
         if (from < count) {
             play_next_known = 1;
+            play_recommended = !strcmp(list[from].provider, "autoplay");
             memcpy(play_uid, list[from].uid, sizeof play_uid);
             *cur = list[from++].track;
         }
@@ -1027,13 +1147,26 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
     char uri[48];
     cur.id[0] = '\0';
     play_uid[0] = '\0';
-    play_next_count = play_next_known = 0;
+    play_next_count = play_next_known = play_recommended = 0;
+    /* A station of recommendations: the list it follows is the context, as
+     * before they were handed over, and its songs are recommendations. */
+    char main_uri[96];
+    const int station = moved && !strncmp(context_uri, "spotify:station:", 16);
+    if (station) {
+        snprintf(main_uri, sizeof main_uri, "spotify:%.80s", context_uri + 16);
+        context_uri = main_uri;
+    }
     if (moved) {
         take_queue(!strncmp(track_uri, "spotify:track:", 14) ? track_uri + 14 : "", &cur);
         if (cur.id[0]) {
             snprintf(uri, sizeof uri, "spotify:track:%.22s", cur.id);
             track_uri = uri;
         }
+    }
+    if (station) {
+        play_recommended = strcmp(context_uri, track_uri) != 0;
+        for (int i = 0; i < play_next_count; ++i)
+            if (strcmp(play_next[i].provider, "queue")) strcpy(play_next[i].provider, "autoplay");
     }
     /* A song from a search is its own list: nothing to load. */
     int n = cur.id[0] && !strncmp(context_uri, "spotify:track:", 14) ? 0 : load_context(context_uri);
@@ -1070,6 +1203,7 @@ static void start_context(const char *context_uri, const char *track_uri, int fa
     c.next = play_next;
     c.next_count = play_next_known ? play_next_count : -1;
     memcpy(c.uid, play_uid, sizeof c.uid);
+    c.recommended = play_recommended;
     copy_text(c.context_uri, sizeof c.context_uri, context_uri, strlen(context_uri));
     play_tracks_busy = 1;
     post(&c);
@@ -1541,7 +1675,8 @@ static int jump_other_way(tx_command *c)
               strlen(cluster_now.context_uri));
     unlock_cluster();
     const int listed = !strcmp(c->provider, "context") && !strncmp(c->context_uri, "spotify:", 8) &&
-                       strncmp(c->context_uri, "spotify:track:", 14);
+                       strncmp(c->context_uri, "spotify:track:", 14) &&
+                       strncmp(c->context_uri, "spotify:station:", 16);
     log_printf("CONNECT: jump refused; the song is %d ahead in %s%s\n", steps,
                c->context_uri[0] ? c->context_uri : "no list", shuffled ? ", shuffled" : "");
     if (listed && !shuffled) {
@@ -1670,6 +1805,7 @@ static int move_list(tx_command *c)
     int arrived = 0;
     for (int way = tx_list.whole ? 0 : tx_list.context_uri[0] ? 1 : 2; way < 3 && !quit && online;
          ++way) {
+        if (way == 1 && !tx_list.context_uri[0]) continue;
         c->type = way == 0 ? CONNECT_TX_TRANSFER : CONNECT_TX_LIST;
         c->value = way == 2;
         lock_cluster();
@@ -1684,7 +1820,8 @@ static int move_list(tx_command *c)
         arrived = 1;
         if (way < 2 && !list_matches(4000)) continue;
         fix_position(c, since);
-        if (way < 2) return 1;
+        /* For the same song, its recommendations may be the same too. */
+        if (way < 2 || list_matches(2000)) return 1;
         move_queue(c);
     }
     c->type = CONNECT_TX_LIST;

@@ -12,6 +12,8 @@
 #define CONNECT_NEXT_MAX 80
 /* An entry's name in its list: 16 to 32 characters, 80 for a recommendation. */
 #define CONNECT_UID 160
+/* Where a song in the queue comes from. */
+enum { CONNECT_FROM_LIST, CONNECT_FROM_USER, CONNECT_FROM_SPOTIFY };    /* the last: recommended */
 typedef struct {
     spotify_track track;    /* the name may be empty until has_details */
     char uid[CONNECT_UID];
@@ -46,6 +48,7 @@ typedef struct {
     const connect_next *next;
     int next_count;         /* -1: not known */
     char uid[CONNECT_UID];  /* the song's in that device's list; may be empty */
+    int recommended;        /* the song is one of Spotify's recommendations */
     int shuffle, repeat;    /* -1: leave as is */
     char context_uri[96];
     spotify_track track;    /* CONNECT_NEXT, CONNECT_ADD */
@@ -56,7 +59,7 @@ typedef struct {
     int active;             /* a track is loaded (playing or paused) */
     int playing;
     char track_id[24], uid[CONNECT_UID];
-    int queued;             /* the song was added by hand */
+    int from;               /* CONNECT_FROM_ */
     char context_uri[96];
     unsigned int position_ms, duration_ms;
     int shuffle, repeat, volume;
@@ -82,6 +85,7 @@ typedef struct {
     spotify_track track;    /* id empty: not a song (a podcast), or nothing */
     int has_details;        /* track's cover and album are known */
     char uid[CONNECT_UID];  /* the song's */
+    int recommended;        /* the song is one of Spotify's recommendations */
     char revision[24];      /* of its queue: a number, to change it */
     char context_uri[96];
     int playing, shuffle, repeat;
@@ -90,14 +94,15 @@ typedef struct {
 } connect_cluster;
 
 /* A song of this PSP's queue, for the apps. key comes back in CONNECT_NEXT. */
-#define CONNECT_UPCOMING 40
+#define CONNECT_UPCOMING 50
 typedef struct {
     char id[24], uid[CONNECT_UID];
-    int key, queued;
+    int key, from;
 } connect_upcoming;
 
 /* This PSP's music for another device: the song that plays and those after
- * it. whole: they are just how context_uri goes on, so Spotify can move it. */
+ * it. whole: they are just how context_uri goes on, or recommendations (see
+ * build_handover), so Spotify can move it. */
 #define CONNECT_LIST_MAX 200
 typedef struct {
     char context_uri[96];   /* where they come from; may be empty */
