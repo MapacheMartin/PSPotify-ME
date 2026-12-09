@@ -8,29 +8,24 @@ Todo lo que hace la app de base es trabajo de Luxotick y sus colaboradores; este
 
 En un PSP Go (480×272), con el tema Flat.
 
-<p align="center">
-  <img src="docs/screenshots/personal/now-playing-flat.png" width="384" alt="Now Playing con el tema Flat">
-  <img src="docs/screenshots/personal/compact.png" width="384" alt="Now Playing compacto con el slide cerrado">
-</p>
-<p align="center"><sub>Now Playing con el tema Flat · el modo compacto, con el slide cerrado</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/personal/connect-remote.png" width="384" alt="El PSP como control remoto de la PC">
-  <img src="docs/screenshots/personal/devices.png" width="384" alt="Elegir dónde suena la música">
-</p>
-<p align="center"><sub>Spotify Connect: el PSP controla la música de la PC · SELECT elige dónde suena</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/personal/queue.png" width="384" alt="La fila de reproducción">
-  <img src="docs/screenshots/personal/queue-remote.png" width="384" alt="La fila de la PC vista desde el PSP">
-</p>
-<p align="center"><sub>La fila de reproducción del PSP · la de la PC, vista desde el PSP</sub></p>
-
-<p align="center">
-  <img src="docs/screenshots/personal/search.png" width="384" alt="Search">
-  <img src="docs/screenshots/personal/wifi-reconnecting.png" width="384" alt="Reconectando el Wi-Fi">
-</p>
-<p align="center"><sub>Search · el Wi-Fi se reconecta solo tras un corte</sub></p>
+<table>
+<tr>
+<td align="center"><img src="docs/screenshots/personal/now-playing-flat.png" width="384" alt="Now Playing con el tema Flat"><br><sub>Now Playing con el tema Flat</sub></td>
+<td align="center"><img src="docs/screenshots/personal/compact.png" width="384" alt="El modo compacto, con el slide cerrado"><br><sub>El modo compacto, con el slide cerrado</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/screenshots/personal/connect-remote.png" width="384" alt="Spotify Connect: el PSP controla la música de la PC"><br><sub>Spotify Connect: el PSP controla la música de la PC</sub></td>
+<td align="center"><img src="docs/screenshots/personal/devices.png" width="384" alt="SELECT elige dónde suena"><br><sub>SELECT elige dónde suena</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/screenshots/personal/queue.png" width="384" alt="La fila de reproducción del PSP"><br><sub>La fila de reproducción del PSP</sub></td>
+<td align="center"><img src="docs/screenshots/personal/queue-remote.png" width="384" alt="La fila de la PC, vista desde el PSP"><br><sub>La fila de la PC, vista desde el PSP</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/screenshots/personal/search.png" width="384" alt="Search"><br><sub>Search</sub></td>
+<td align="center"><img src="docs/screenshots/personal/wifi-reconnecting.png" width="384" alt="El Wi-Fi se reconecta solo tras un corte"><br><sub>El Wi-Fi se reconecta solo tras un corte</sub></td>
+</tr>
+</table>
 
 ## Qué cambia en este build
 
