@@ -51,7 +51,7 @@ En un PSP Go (480×272), con el tema Flat.
 **Modo compacto y botones**
 - **Modo compacto:** solo Now Playing en pantalla, en grande, con reloj si lo activas (**Settings → Appearance → Clock on compact Now Playing**).
   - En el **PSP Go** aparece al cerrar el slide.
-  - En los modelos **sin slide** (PSP-1000, 2000, 3000 y Street) aparece al subir el interruptor **HOLD**, si activas **Settings → Controls → HOLD: compact Now Playing**. HOLD bloquea los botones como siempre, así que el PSP puede ir en el bolsillo sin cambiar de canción por accidente.
+  - En los modelos **sin slide** (PSP-1000, 2000, 3000 y Street) aparece al poner el interruptor de encendido en **HOLD**, si activas **Settings → Controls → HOLD: compact Now Playing**. HOLD bloquea los botones como siempre, así que el PSP puede ir en el bolsillo sin cambiar de canción por accidente.
 - En el PSP Go, **Settings → Controls → Closed slide: turn off L and R** evita que L y R cambien de canción en el bolsillo con el slide cerrado.
 - **START** abre un menú (seguir escuchando, ver los controles o salir) y **♪** cambia el preset del ecualizador.
 
