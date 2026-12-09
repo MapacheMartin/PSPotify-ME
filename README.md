@@ -1,3 +1,61 @@
+# PSPotify ME · build personal
+
+> **Este es un build personal**, basado en [PSPotify ME](https://github.com/Luxotick/PSPotify-ME) de Luxotick. Lo uso en un PSP Go con firmware 6.61 y ARK. No es la versión oficial: si algo falla en este build, repórtalo aquí, no en el repo original.
+
+Todo lo que hace la app de base es trabajo de Luxotick y sus colaboradores; este build agrega cambios encima de la versión 0.3.2. Más abajo está el README original (en inglés), ya actualizado con estos cambios.
+
+## Qué cambia en este build
+
+**Spotify Connect** (experimental; se activa en **Settings → Playback → Spotify Connect**)
+- Si otro dispositivo ya está sonando, el PSP se vuelve su control remoto: muestra su canción y su fila de reproducción.
+- Saltas directo a cualquier canción de la fila, sin pasar una por una.
+- **SELECT** en Now Playing elige dónde suena la música: el PSP, la PC o el celular.
+- La música pasa del PSP a otro dispositivo y de regreso **conservando el punto de la canción y la fila**. Las recomendaciones de Spotify siguen llegando como recomendaciones, no como canciones agregadas a mano.
+
+**Reposo**
+- El PSP no se duerme mientras suena música, ni en el PSP ni en otro dispositivo que controle.
+- **Settings → Playback → Sleep when nothing plays**: lo duerme tras 5 a 30 minutos sin música.
+
+**Wi-Fi**
+- Si se cae la conexión, se reconecta solo.
+- Prueba cada conexión guardada, empezando por la última que funcionó, y espera si el interruptor WLAN está apagado.
+
+**PSP Go y botones**
+- Con el slide cerrado se muestra Now Playing compacto, con reloj si lo activas (**Settings → Appearance → Clock on compact Now Playing**).
+- **Settings → Controls → Closed slide: turn off L and R** evita que L y R cambien de canción en el bolsillo.
+- **HOLD** puede mostrar también el Now Playing compacto.
+- **START** abre un menú (seguir escuchando, ver los controles o salir) y **♪** cambia el preset del ecualizador.
+
+**Canciones parecidas**
+- Al poner una canción desde Search, después siguen canciones parecidas de Spotify. Se apaga en **Settings → Playback → Autoplay similar songs**.
+
+**Tema Flat**
+- Un tema oscuro con estilo plano: íconos rellenos, botón de play blanco e íconos de Settings sin recuadros de color.
+- Viene incluido; elígelo en **Settings → Themes**. Para usar el estilo en otro tema, agrega `style = flat` a su `theme.ini`.
+
+## Instalar
+
+1. Descarga `PSPotify-ME-TEST-<número>.zip` de los [Releases de este fork](https://github.com/MapacheMartin/PSPotify-ME/releases).
+2. Copia su carpeta `PSP` a la raíz de la Memory Stick, reemplazando los archivos. Tu vinculación con Spotify y tus ajustes se conservan.
+3. Abre **PSPotify ME** desde *Game → Memory Stick*. La primera vez se vincula con un código en **spotify.com/pair**, igual que el original.
+
+> **Ojo con las actualizaciones:** la app busca versiones nuevas en la página de Luxotick. Si te ofrece una, es la **oficial**, e instalarla reemplaza este build. Para quedarte con este, elige no actualizar, o apaga la búsqueda en **Settings → About**.
+
+## Ramas
+
+| Rama | Qué es |
+|---|---|
+| `personal/build-47` | Este build (la rama principal de este fork) |
+| `personal/build-46` | El build anterior |
+| `master` | Igual al repo original |
+| `pr/network-recovery` | Solo la reconexión del Wi-Fi, enviada al repo original |
+
+## Aviso
+
+Proyecto no oficial, sin relación con Spotify ni con Sony. Usa los servicios privados de Spotify, que pueden cambiar o bloquearlo en cualquier momento. Requiere Spotify Premium.
+
+---
+
 # PSPotify ME
 
 > **Work in progress.** It plays full Spotify tracks on real hardware, but expect rough edges and missing features. See [Status](#status).
