@@ -1,5 +1,7 @@
 # PSPotify ME · personal build
 
+[Español](README.es.md) · **English**
+
 > **This is a personal build** of [PSPotify ME](https://github.com/Luxotick/PSPotify-ME) by Luxotick. I use it on a PSP Go with firmware 6.61 and ARK. It is not the official version: if something breaks in this build, report it here, not in the original repository.
 
 Everything the app does at its core is the work of Luxotick and its contributors; this build adds changes on top of version 0.3.2. The original README follows further down, already updated with these changes.
