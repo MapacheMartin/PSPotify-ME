@@ -4,7 +4,7 @@
 
 > **This is a personal build** of [PSPotify ME](https://github.com/Luxotick/PSPotify-ME) by Luxotick. I use it on a PSP Go with firmware 6.61 and ARK. It is not the official version: if something breaks in this build, report it here, not in the original repository.
 
-Everything the app does at its core is the work of Luxotick and its contributors; this build adds changes on top of version 0.3.2. The original README follows further down, already updated with these changes.
+Everything the app does at its core is the work of Luxotick and its contributors; this build adds changes on top of version 0.3.3. The original README follows further down, already updated with these changes.
 
 ## Screenshots
 
@@ -41,7 +41,7 @@ On a PSP Go (480×272), with the Flat theme.
 - The PSP does not go to sleep while music is playing, on the PSP or on another device it controls.
 - **Settings → Playback → Sleep when nothing plays** puts it to sleep after 5 to 30 minutes without music.
 
-**Wi-Fi**
+**Wi-Fi** (also in the official version since 0.3.3)
 - If the connection drops, it reconnects on its own.
 - It tries each saved connection, starting with the last one that worked, and waits if the WLAN switch is off.
 
@@ -71,10 +71,10 @@ On a PSP Go (480×272), with the Flat theme.
 
 | Branch | What it is |
 |---|---|
-| `personal/build-47` | This build (this fork's default branch) |
-| `personal/build-46` | The previous build |
+| `personal/build-48` | This build (this fork's default branch) |
+| `personal/build-47`, `personal/build-46` | Earlier builds |
 | `master` | Same as the original repository |
-| `pr/network-recovery` | Only the Wi-Fi reconnection, sent to the original repository |
+| `pr/network-recovery` | Only the Wi-Fi reconnection; merged into the original in version 0.3.3 |
 
 ## Disclaimer
 

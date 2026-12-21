@@ -4,7 +4,7 @@
 
 > **Este es un build personal**, basado en [PSPotify ME](https://github.com/Luxotick/PSPotify-ME) de Luxotick. Lo uso en un PSP Go con firmware 6.61 y ARK. No es la versión oficial: si algo falla en este build, repórtalo aquí, no en el repo original.
 
-Todo lo que hace la app de base es trabajo de Luxotick y sus colaboradores; este build agrega cambios encima de la versión 0.3.2. El resto de la documentación (controles, ajustes, temas, cómo compilar) está en el [README en inglés](README.md#pspotify-me), ya actualizado con estos cambios.
+Todo lo que hace la app de base es trabajo de Luxotick y sus colaboradores; este build agrega cambios encima de la versión 0.3.3. El resto de la documentación (controles, ajustes, temas, cómo compilar) está en el [README en inglés](README.md#pspotify-me), ya actualizado con estos cambios.
 
 ## Capturas
 
@@ -41,7 +41,7 @@ En un PSP Go (480×272), con el tema Flat.
 - El PSP no se duerme mientras suena música, ni en el PSP ni en otro dispositivo que controle.
 - **Settings → Playback → Sleep when nothing plays**: lo duerme tras 5 a 30 minutos sin música.
 
-**Wi-Fi**
+**Wi-Fi** (también en la versión oficial desde la 0.3.3)
 - Si se cae la conexión, se reconecta solo.
 - Prueba cada conexión guardada, empezando por la última que funcionó, y espera si el interruptor WLAN está apagado.
 
@@ -71,10 +71,10 @@ En un PSP Go (480×272), con el tema Flat.
 
 | Rama | Qué es |
 |---|---|
-| `personal/build-47` | Este build (la rama principal de este fork) |
-| `personal/build-46` | El build anterior |
+| `personal/build-48` | Este build (la rama principal de este fork) |
+| `personal/build-47`, `personal/build-46` | Builds anteriores |
 | `master` | Igual al repo original |
-| `pr/network-recovery` | Solo la reconexión del Wi-Fi, enviada al repo original |
+| `pr/network-recovery` | Solo la reconexión del Wi-Fi; ya integrada en el original desde la versión 0.3.3 |
 
 ## Aviso
 
